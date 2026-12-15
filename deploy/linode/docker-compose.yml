@@ -1,0 +1,37 @@
+# Runs the assistant on a single server (the Linode), next to PocketBase,
+# behind Apache. See README.md.
+#
+#   cd deploy/linode
+#   docker compose up -d --build
+services:
+  assistant:
+    build: ../..
+    image: opk-whatsapp-ai:local
+    restart: unless-stopped
+    # Shares the server's network: the service reaches PocketBase at
+    # 127.0.0.1:8090 as before, and school databases see the server's own
+    # IP address.
+    network_mode: host
+    # Secrets and settings, kept on the server only (never committed).
+    env_file: .env
+    environment:
+      # Only Apache on this server can reach it.
+      LISTEN_HOST: 127.0.0.1
+      # 8086 so it can run beside the old bot (8085) until Apache switches.
+      PORT: "8086"
+      # One server: queue and duplicate check in memory.
+      QUEUE: memory
+      DEDUPE: memory
+    volumes:
+      # Holds orgs.json once you serve more than one organization.
+      - ./config:/config:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # The server finishes replies in progress for up to 25 seconds.
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

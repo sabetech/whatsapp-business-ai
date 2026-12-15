@@ -40,3 +40,7 @@ orgs.json
 *.tfvars
 !*.tfvars.example
 crash.log
+
+# Server-only configuration for the single-server deployment
+deploy/linode/config/*
+!deploy/linode/config/.gitkeep
