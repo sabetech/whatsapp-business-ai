@@ -51,7 +51,8 @@ func Open(ctx context.Context, o Options) (*sql.DB, error) {
 	cfg.Passwd = o.Password
 	cfg.ParseTime = true
 	cfg.Loc = time.UTC
-	cfg.Timeout = 10 * time.Second
+	// Fail fast when the server is unreachable.
+	cfg.Timeout = 5 * time.Second
 	cfg.ReadTimeout = 60 * time.Second
 	cfg.WriteTimeout = 30 * time.Second
 	if o.TLS != "" {

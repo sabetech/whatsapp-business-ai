@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+
+	"opk-whatsapp-ai/internal/datasource"
 )
 
 type namedRunner string
@@ -16,11 +18,18 @@ func (n namedRunner) Run(_ context.Context, msg string) (string, error) {
 	return string(n) + ": " + msg, nil
 }
 
+type downRunner struct{}
+
+func (downRunner) Run(context.Context, string) (string, error) {
+	return "", datasource.ErrUnavailable
+}
+
 func chatRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	keys := map[string]ChatOrg{
 		"opk-key":    {ID: "opk", Agent: namedRunner("opk")},
 		"school-key": {ID: "school", Agent: namedRunner("school")},
+		"down-key":   {ID: "down", Agent: downRunner{}},
 	}
 	r := gin.New()
 	NewChatHandler(func(k string) (ChatOrg, bool) {
@@ -60,5 +69,15 @@ func TestChatKeyPicksOrganization(t *testing.T) {
 		if rec.Code != http.StatusOK || rec.Body.String() != want {
 			t.Errorf("%s: %d %s, want %s", key, rec.Code, rec.Body.String(), want)
 		}
+	}
+}
+
+func TestChatOrgUnavailable(t *testing.T) {
+	r := chatRouter()
+	if rec := chat(r, "Bearer down-key", `{"message":"hi"}`); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status %d, want 503", rec.Code)
+	}
+	if rec := chat(r, "Bearer opk-key", `{"message":"hi"}`); rec.Code != http.StatusOK {
+		t.Errorf("other organization: status %d", rec.Code)
 	}
 }

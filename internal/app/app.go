@@ -10,7 +10,10 @@ package app
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"opk-whatsapp-ai/internal/agent"
@@ -129,17 +132,17 @@ func BuildData(ctx context.Context, oc config.OrgConfig) (*Data, error) {
 }
 
 // Org is one organization's runtime.
+//
+// Its routing details (business number, chat key, WhatsApp sender) come
+// from configuration and are always there. Everything that needs its data
+// source is set by Connect, and Monitor keeps checking the source after
+// that, so one organization's outage never stops the service or the other
+// organizations: while its source is down, its users get ErrUnavailable
+// at once instead of waiting on timeouts.
 type Org struct {
 	ID   string
 	Name string
 
-	Source datasource.Source
-	// Agent answers the chat API and, outside schools, every WhatsApp user.
-	// For a school it is the staff agent.
-	Agent *agent.Agent
-	// Users finds the organization's users by phone number; nil when the
-	// data source has no user directory yet.
-	Users users.Finder
 	// WhatsApp sends from the organization's own business number; nil when
 	// the organization has no WhatsApp number.
 	WhatsApp      *whatsapp.Client
@@ -147,75 +150,239 @@ type Org struct {
 
 	ChatAPIKey string
 
-	// For schools: parents get an agent of their own, built per message.
-	school    *smartschool.School
+	cfg       config.OrgConfig
 	llmClient *llm.Client
-	loc       *time.Location
-	currency  string
+
+	rt        atomic.Pointer[runtime] // nil until connected
+	available atomic.Bool
+	firstTry  chan struct{} // closed after the first connection attempt
+	firstOnce sync.Once
+}
+
+// runtime is the part of an organization built from its data source.
+type runtime struct {
+	source datasource.Source
+	// agent answers the chat API and, outside schools, every WhatsApp
+	// user. For a school it is the staff agent.
+	agent *agent.Agent
+	users users.Finder
+	// For schools: parents get an agent of their own, built per message.
+	school *smartschool.School
+}
+
+// NewOrg prepares an organization without contacting its data source; call
+// Connect or Monitor next. It fails only on configuration mistakes.
+// llmClient is shared by all organizations; apiVersion is the WhatsApp Graph
+// API version.
+func NewOrg(oc config.OrgConfig, llmClient *llm.Client, apiVersion string) (*Org, error) {
+	org := &Org{
+		ID:         oc.ID,
+		Name:       oc.Name,
+		ChatAPIKey: oc.ChatAPIKey,
+		cfg:        oc,
+		llmClient:  llmClient,
+		firstTry:   make(chan struct{}),
+	}
+	if oc.HasWhatsApp() {
+		if !hasUserDirectory(oc) {
+			return nil, fmt.Errorf("organization %q: WhatsApp sender lookup is not yet available for the %s data source without a profile that has users", oc.ID, oc.DataSource)
+		}
+		org.PhoneNumberID = oc.WhatsAppPhoneNumberID
+		org.WhatsApp = whatsapp.NewClient(oc.WhatsAppAccessToken, oc.WhatsAppPhoneNumberID, apiVersion)
+	}
+	return org, nil
+}
+
+// hasUserDirectory reports whether BuildData sets a Directory for oc.
+func hasUserDirectory(oc config.OrgConfig) bool {
+	return oc.DataSource == "pocketbase" || oc.Profile == "smartschool"
+}
+
+// SourceKind is the configured data source type (pocketbase, mysql).
+func (o *Org) SourceKind() string { return o.cfg.DataSource }
+
+// Available reports whether the data source is connected and answering.
+func (o *Org) Available() bool { return o.available.Load() }
+
+// Connect connects to the data source and builds the tools and agent. It
+// may be called again after a failure.
+func (o *Org) Connect(ctx context.Context) error {
+	data, err := BuildData(ctx, o.cfg)
+	if err != nil {
+		return err
+	}
+
+	registry := tools.NewRegistry()
+	for _, t := range data.Tools {
+		if err := registry.Register(t); err != nil {
+			return fmt.Errorf("register tool: %w", err)
+		}
+	}
+
+	o.rt.Store(&runtime{
+		source: data.Source,
+		agent:  agent.New(o.llmClient, registry, o.cfg.Location, o.cfg.Currency, data.Instructions),
+		users:  data.Directory,
+		school: data.School,
+	})
+	o.available.Store(true)
+	return nil
+}
+
+// Monitoring intervals; variables so tests can shorten them.
+var (
+	connectTimeout     = 15 * time.Second
+	retryMin           = 5 * time.Second
+	retryMax           = time.Minute
+	checkInterval      = 20 * time.Second
+	checkTimeout       = 5 * time.Second
+	failuresToMarkDown = 2
+)
+
+// Monitor connects the organization, retrying until it succeeds, then
+// checks its data source regularly: after failuresToMarkDown failed checks
+// in a row the organization is marked unavailable, and the first good check
+// marks it available again. It returns when ctx is done.
+func (o *Org) Monitor(ctx context.Context) {
+	defer o.markTried()
+
+	for wait := retryMin; o.rt.Load() == nil; wait = min(wait*2, retryMax) {
+		cctx, cancel := context.WithTimeout(ctx, connectTimeout)
+		err := o.Connect(cctx)
+		cancel()
+		if err == nil {
+			log.Printf("Organization %q: connected to %s data source", o.ID, o.SourceKind())
+			break
+		}
+		log.Printf("Organization %q: cannot connect to %s data source (retrying in %s): %v", o.ID, o.SourceKind(), wait, err)
+		o.markTried()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+	o.markTried()
+
+	failures := 0
+	ticker := time.NewTicker(checkInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		cctx, cancel := context.WithTimeout(ctx, checkTimeout)
+		err := o.rt.Load().source.Health(cctx)
+		cancel()
+		switch {
+		case err == nil:
+			failures = 0
+			if !o.available.Swap(true) {
+				log.Printf("Organization %q: %s data source is back", o.ID, o.SourceKind())
+			}
+		case ctx.Err() != nil:
+			return
+		default:
+			failures++
+			if failures >= failuresToMarkDown && o.available.Swap(false) {
+				log.Printf("Organization %q: %s data source unavailable; answering its users with a notice until it is back: %v", o.ID, o.SourceKind(), err)
+			}
+		}
+	}
+}
+
+func (o *Org) markTried() { o.firstOnce.Do(func() { close(o.firstTry) }) }
+
+// FirstAttempt is closed once Monitor has tried to connect for the first
+// time, whether or not it succeeded.
+func (o *Org) FirstAttempt() <-chan struct{} { return o.firstTry }
+
+// current returns the runtime if the organization is available.
+func (o *Org) current() (*runtime, error) {
+	rt := o.rt.Load()
+	if rt == nil || !o.available.Load() {
+		return nil, datasource.ErrUnavailable
+	}
+	return rt, nil
+}
+
+// Health checks the data source now.
+func (o *Org) Health(ctx context.Context) error {
+	rt := o.rt.Load()
+	if rt == nil {
+		return datasource.ErrUnavailable
+	}
+	return rt.source.Health(ctx)
+}
+
+// FindByPhone finds a user of the organization by phone number.
+func (o *Org) FindByPhone(ctx context.Context, number string) (*users.User, error) {
+	rt, err := o.current()
+	if err != nil {
+		return nil, err
+	}
+	if rt.users == nil {
+		return nil, fmt.Errorf("organization %q has no user directory", o.ID)
+	}
+	return rt.users.FindByPhone(ctx, number)
+}
+
+// Run answers a chat API message with the organization's agent.
+func (o *Org) Run(ctx context.Context, message string) (string, error) {
+	rt, err := o.current()
+	if err != nil {
+		return "", err
+	}
+	return rt.agent.Run(ctx, message)
+}
+
+// Agent returns the main agent (the staff agent for a school).
+func (o *Org) Agent() (*agent.Agent, error) {
+	rt, err := o.current()
+	if err != nil {
+		return nil, err
+	}
+	return rt.agent, nil
+}
+
+// Source returns the data source.
+func (o *Org) Source() (datasource.Source, error) {
+	rt, err := o.current()
+	if err != nil {
+		return nil, err
+	}
+	return rt.source, nil
 }
 
 // AgentFor returns the agent that answers u. A school parent gets an agent
 // whose only tools read their own children, built fresh for the message;
 // school staff get the staff agent; anyone else in a school is refused.
 func (o *Org) AgentFor(u *users.User) (*agent.Agent, error) {
-	if o.school == nil {
-		return o.Agent, nil
+	rt, err := o.current()
+	if err != nil {
+		return nil, err
+	}
+	if rt.school == nil {
+		return rt.agent, nil
 	}
 	switch u.Kind {
 	case users.KindStaff:
-		return o.Agent, nil
+		return rt.agent, nil
 	case users.KindParent:
 		if len(u.StudentIDs) == 0 {
 			return nil, users.ErrNotPermitted
 		}
 		registry := tools.NewRegistry()
-		for _, t := range o.school.ParentTools(u.StudentIDs) {
+		for _, t := range rt.school.ParentTools(u.StudentIDs) {
 			if err := registry.Register(t); err != nil {
 				return nil, err
 			}
 		}
-		return agent.NewWithCore(o.llmClient, registry, o.loc, o.currency, smartschool.ParentCorePrompt, ""), nil
+		return agent.NewWithCore(o.llmClient, registry, o.cfg.Location, o.cfg.Currency, smartschool.ParentCorePrompt, ""), nil
 	}
 	return nil, users.ErrNotPermitted
-}
-
-// BuildOrg builds an organization's runtime. llmClient is shared by all
-// organizations; apiVersion is the WhatsApp Graph API version.
-func BuildOrg(ctx context.Context, oc config.OrgConfig, llmClient *llm.Client, apiVersion string) (*Org, error) {
-	data, err := BuildData(ctx, oc)
-	if err != nil {
-		return nil, fmt.Errorf("organization %q: %w", oc.ID, err)
-	}
-
-	registry := tools.NewRegistry()
-	for _, t := range data.Tools {
-		if err := registry.Register(t); err != nil {
-			return nil, fmt.Errorf("organization %q: register tool: %w", oc.ID, err)
-		}
-	}
-
-	org := &Org{
-		ID:         oc.ID,
-		Name:       oc.Name,
-		Source:     data.Source,
-		Agent:      agent.New(llmClient, registry, oc.Location, oc.Currency, data.Instructions),
-		ChatAPIKey: oc.ChatAPIKey,
-		Users:      data.Directory,
-		school:     data.School,
-		llmClient:  llmClient,
-		loc:        oc.Location,
-		currency:   oc.Currency,
-	}
-
-	if oc.HasWhatsApp() {
-		if org.Users == nil {
-			return nil, fmt.Errorf("organization %q: WhatsApp sender lookup is not yet available for the %s data source", oc.ID, data.Source.Kind())
-		}
-		org.PhoneNumberID = oc.WhatsAppPhoneNumberID
-		org.WhatsApp = whatsapp.NewClient(oc.WhatsAppAccessToken, oc.WhatsAppPhoneNumberID, apiVersion)
-	}
-
-	return org, nil
 }
 
 func joinNonEmpty(parts ...string) string {

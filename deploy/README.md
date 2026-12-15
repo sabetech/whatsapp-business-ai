@@ -81,7 +81,7 @@ Rough monthly cost at low traffic, eu-west-1: NAT gateway ~$35, load balancer ~$
 - **Logs:** `aws logs tail /ecs/opk-whatsapp-ai --follow`.
 - **Failed messages:** messages in the dead-letter queue (`terraform output dead_letter_queue_url`) failed 5 times. Read them in the SQS console to see which organization and sender. They are not retried automatically: the questions are probably stale by now.
 - **More capacity:** raise `workers` (messages per copy at once) or `desired_count` (copies).
-- **Startup failure:** if any organization's data source can't be reached when the service starts, the whole service fails to start, and ECS keeps retrying. The logs say which organization. During a deployment, the circuit breaker rolls back to the previous version, so the running copy keeps answering.
+- **An organization's data source is down:** only that organization is affected. Its users get "Sorry, I can't reach the records right now. Please try again in a little while." at once, and `/api/chat` answers 503 for it; every other organization carries on. The service checks each data source every 20 seconds, marks one unavailable after two failed checks, and back as soon as it answers. If a source is down when the service starts, the service starts anyway and keeps retrying it (every 5 seconds, slowing to once a minute). The logs say which organization; `/health/datasource` shows each one's status. Only configuration mistakes (bad `orgs.json`, a missing secret) stop the service from starting.
 
 ## Security notes
 

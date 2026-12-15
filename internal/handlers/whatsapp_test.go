@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/agent"
+	"opk-whatsapp-ai/internal/datasource"
 	"opk-whatsapp-ai/internal/dedupe"
 	"opk-whatsapp-ai/internal/queue"
 	"opk-whatsapp-ai/internal/users"
@@ -297,5 +298,44 @@ func TestWhatsAppNotPermittedUser(t *testing.T) {
 
 	if got := m.sent["233241234567"]; len(got) != 1 || got[0] != msgNotRegistered {
 		t.Errorf("sent = %v", got)
+	}
+}
+
+type downUsers struct{}
+
+func (downUsers) FindByPhone(context.Context, string) (*users.User, error) {
+	return nil, datasource.ErrUnavailable
+}
+
+// One organization's data source being down must not affect another's
+// users, and its own users get a notice at once.
+func TestWhatsAppOrgOutageIsIsolated(t *testing.T) {
+	opkM, opkA := &fakeMessenger{}, &fakeAgent{}
+	schM, schA := &fakeMessenger{}, &fakeAgent{}
+	r, h := newTestHandler(map[string]WhatsAppOrg{
+		"pn-opk": {ID: "opk", Messenger: opkM, AgentFor: agentFor(opkA),
+			Users: fakeUsers{"233241234567": {ID: "u1", Name: "Ama"}}},
+		"pn-school": {ID: "school", Messenger: schM, AgentFor: agentFor(schA), Users: downUsers{}},
+	})
+
+	for _, m := range [][3]string{
+		{"pn-school", "233209999999", "wamid.s1"},
+		{"pn-opk", "233241234567", "wamid.o1"},
+	} {
+		body := textWebhookTo(m[0], m[1], m[2], "hello")
+		if code := post(r, body, sign(body)); code != http.StatusOK {
+			t.Fatalf("status %d", code)
+		}
+	}
+	h.Wait()
+
+	if got := schM.sent["233209999999"]; len(got) != 1 || got[0] != msgUnavailable {
+		t.Errorf("school reply = %v, want the unavailable notice", got)
+	}
+	if len(schA.callers) != 0 {
+		t.Error("school agent ran while its data source was down")
+	}
+	if got := opkM.sent["233241234567"]; len(got) != 1 || got[0] != "answer to: hello" {
+		t.Errorf("OPK reply = %v", got)
 	}
 }

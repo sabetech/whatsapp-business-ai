@@ -8,14 +8,15 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-
-	"opk-whatsapp-ai/internal/datasource"
 )
 
 // HealthOrg is one organization's data source, for health checks.
 type HealthOrg struct {
-	ID     string
-	Source datasource.Source
+	ID string
+	// Kind names the data source type (pocketbase, mysql).
+	Kind string
+	// Check tests the data source now.
+	Check func(ctx context.Context) error
 }
 
 type HealthHandler struct {
@@ -59,8 +60,8 @@ func (h *HealthHandler) DataSourceHealth(c *gin.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			r := orgHealth{Org: o.ID, Source: o.Source.Kind(), Status: "ok"}
-			if err := o.Source.Health(ctx); err != nil {
+			r := orgHealth{Org: o.ID, Source: o.Kind, Status: "ok"}
+			if err := o.Check(ctx); err != nil {
 				log.Printf("health[%s]: %s unavailable: %v", o.ID, r.Source, err)
 				r.Status = "unavailable"
 			}

@@ -48,17 +48,24 @@ func main() {
 
 	llmClient := llm.NewClient(cfg.OpenRouterAPIKey, cfg.OpenRouterBaseURL, cfg.OpenRouterModel)
 
+	// Organizations are prepared without touching their data sources, so a
+	// source that is down never stops the service: its organization keeps
+	// retrying in the background while the others run.
 	var orgs []*app.Org
 	for _, oc := range cfg.Orgs {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		org, err := app.BuildOrg(ctx, oc, llmClient, cfg.WhatsAppAPIVersion)
-		cancel()
+		org, err := app.NewOrg(oc, llmClient, cfg.WhatsAppAPIVersion)
 		if err != nil {
 			log.Fatalf("Set up organization: %v", err)
 		}
-		log.Printf("Organization %q: connected to %s data source", org.ID, org.Source.Kind())
 		orgs = append(orgs, org)
 	}
+
+	monitorCtx, stopMonitors := context.WithCancel(context.Background())
+	defer stopMonitors()
+	for _, o := range orgs {
+		go o.Monitor(monitorCtx)
+	}
+	waitForFirstAttempts(orgs, 20*time.Second)
 
 	registry, err := app.NewRegistry(orgs)
 	if err != nil {
@@ -69,7 +76,7 @@ func main() {
 
 	var health []handlers.HealthOrg
 	for _, o := range registry.All() {
-		health = append(health, handlers.HealthOrg{ID: o.ID, Source: o.Source})
+		health = append(health, handlers.HealthOrg{ID: o.ID, Kind: o.SourceKind(), Check: o.Health})
 	}
 	handlers.NewHealthHandler(health).RegisterRoutes(router)
 
@@ -78,7 +85,7 @@ func main() {
 		if o == nil {
 			return handlers.ChatOrg{}, false
 		}
-		return handlers.ChatOrg{ID: o.ID, Agent: o.Agent}, true
+		return handlers.ChatOrg{ID: o.ID, Agent: o}, true
 	}).RegisterRoutes(router)
 
 	var (
@@ -107,7 +114,7 @@ func main() {
 			waOrgs[o.PhoneNumberID] = handlers.WhatsAppOrg{
 				ID:        o.ID,
 				Messenger: o.WhatsApp,
-				Users:     o.Users,
+				Users:     o,
 				AgentFor: func(u *users.User) (handlers.Responder, error) {
 					return o.AgentFor(u)
 				},
@@ -168,6 +175,27 @@ func main() {
 			left = memQueue.Len()
 		}
 		log.Printf("Shutdown grace period ended with messages still in progress (%d waiting in the memory queue are lost)", left)
+	}
+}
+
+// waitForFirstAttempts gives every organization up to limit to make its
+// first connection attempt, so the service rarely starts answering before
+// its data sources are connected. It never fails: organizations still
+// unconnected keep retrying.
+func waitForFirstAttempts(orgs []*app.Org, limit time.Duration) {
+	deadline := time.After(limit)
+wait:
+	for _, o := range orgs {
+		select {
+		case <-o.FirstAttempt():
+		case <-deadline:
+			break wait
+		}
+	}
+	for _, o := range orgs {
+		if !o.Available() {
+			log.Printf("Organization %q: starting without its data source; its users are told to try later until it connects", o.ID)
+		}
 	}
 }
 

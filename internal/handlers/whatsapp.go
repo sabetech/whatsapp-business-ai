@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/agent"
+	"opk-whatsapp-ai/internal/datasource"
 	"opk-whatsapp-ai/internal/phone"
 	"opk-whatsapp-ai/internal/queue"
 	"opk-whatsapp-ai/internal/users"
@@ -34,6 +35,7 @@ const (
 	msgTextOnly      = "Sorry, I can only read text messages at the moment."
 	msgTooLong       = "Sorry, that message is too long. Please keep questions under 4,000 characters."
 	msgFailed        = "Sorry, I couldn't process your request right now. Please try again shortly."
+	msgUnavailable   = "Sorry, I can't reach the records right now. Please try again in a little while."
 )
 
 // Messenger sends WhatsApp messages.
@@ -181,6 +183,12 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 
 	user, err := org.Users.FindByPhone(ctx, from)
 	switch {
+	case errors.Is(err, datasource.ErrUnavailable):
+		// Answer at once: this organization's data source is down, and
+		// waiting on it would hold a worker other organizations need.
+		log.Printf("whatsapp[%s]: data source unavailable; told %s to try later", org.ID, masked)
+		reply(msgUnavailable)
+		return
 	case errors.Is(err, users.ErrAmbiguous):
 		log.Printf("whatsapp[%s]: %s matches several users; denying", org.ID, masked)
 		reply(msgNotRegistered)
@@ -215,6 +223,10 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 
 	responder, err := org.AgentFor(user)
 	switch {
+	case errors.Is(err, datasource.ErrUnavailable):
+		log.Printf("whatsapp[%s]: data source unavailable; told %s to try later", org.ID, masked)
+		reply(msgUnavailable)
+		return
 	case errors.Is(err, users.ErrNotPermitted):
 		log.Printf("whatsapp[%s]: user %s (%s) is not permitted", org.ID, user.ID, user.Role)
 		reply(msgNotRegistered)

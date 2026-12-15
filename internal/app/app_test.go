@@ -17,7 +17,7 @@ import (
 
 func TestAgentForSchool(t *testing.T) {
 	staffAgent := agent.New(nil, tools.NewRegistry(), time.UTC, "", "")
-	org := &Org{ID: "school", Agent: staffAgent, school: smartschool.New(nil, time.UTC), loc: time.UTC}
+	org := readyOrg("school", &runtime{agent: staffAgent, school: smartschool.New(nil, time.UTC)})
 
 	if a, err := org.AgentFor(&users.User{Kind: users.KindStaff}); err != nil || a != staffAgent {
 		t.Errorf("staff: %v %v", a, err)
@@ -44,7 +44,7 @@ func TestAgentForSchool(t *testing.T) {
 
 func TestAgentForOtherOrgs(t *testing.T) {
 	a := agent.New(nil, tools.NewRegistry(), time.UTC, "", "")
-	org := &Org{ID: "opk", Agent: a}
+	org := readyOrg("opk", &runtime{agent: a})
 	if got, err := org.AgentFor(&users.User{Role: "sales_manager"}); err != nil || got != a {
 		t.Errorf("OPK user: %v %v", got, err)
 	}
@@ -56,7 +56,7 @@ func TestBuildSchoolOrg(t *testing.T) {
 	tdb.Exec(t, `INSERT INTO sessions (id, session) VALUES (1, '2026-27');
 		INSERT INTO sch_settings (id, session_id) VALUES (1, 1);`)
 
-	org, err := BuildOrg(context.Background(), config.OrgConfig{
+	org, err := NewOrg(config.OrgConfig{
 		ID: "school", Profile: "smartschool", DataSource: "mysql",
 		MySQLHost: tdb.Host, MySQLPort: tdb.Port, MySQLDatabase: tdb.Name, MySQLUser: tdb.User, MySQLPassword: tdb.Password,
 		StaffRoles: []string{"Teacher"}, Location: time.UTC, DefaultCountryCode: "233",
@@ -65,10 +65,18 @@ func TestBuildSchoolOrg(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if org.Users == nil || org.WhatsApp == nil || org.Source.Kind() != "mysql" {
-		t.Errorf("org = %+v", org)
+	if err := org.Connect(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-	staffTools := org.Agent.ToolNames()
+	src, err := org.Source()
+	if err != nil || org.WhatsApp == nil || src.Kind() != "mysql" || org.rt.Load().users == nil {
+		t.Fatalf("org = %+v, source err %v", org, err)
+	}
+	staff, err := org.Agent()
+	if err != nil {
+		t.Fatal(err)
+	}
+	staffTools := staff.ToolNames()
 	for _, want := range []string{"find_student", "student_fees", "search_records", "aggregate_records"} {
 		if !slices.Contains(staffTools, want) {
 			t.Errorf("staff agent lacks %s: %v", want, staffTools)
@@ -79,7 +87,7 @@ func TestBuildSchoolOrg(t *testing.T) {
 	}
 
 	// The default allowlist applies: logins and payroll are closed.
-	cols, err := org.Source.Collections(context.Background())
+	cols, err := src.Collections(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,12 +2,15 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+
+	"opk-whatsapp-ai/internal/datasource"
 )
 
 // ChatHandler serves the HTTP chat API. Each request is answered by the
@@ -62,6 +65,13 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 	defer cancel()
 
 	reply, err := org.Agent.Run(ctx, message)
+	if errors.Is(err, datasource.ErrUnavailable) {
+		log.Printf("chat[%s]: data source unavailable", org.ID)
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error": "The organization's data is temporarily unavailable; try again shortly",
+		})
+		return
+	}
 	if err != nil {
 		log.Printf("chat[%s]: agent run failed: %v", org.ID, err)
 		c.JSON(http.StatusBadGateway, gin.H{

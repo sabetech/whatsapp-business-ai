@@ -44,6 +44,10 @@ type Source interface {
 // ErrNotFound is returned by Get when no record has the given ID.
 var ErrNotFound = errors.New("record not found")
 
+// ErrUnavailable means an organization's data source cannot be reached
+// right now. It affects that organization only.
+var ErrUnavailable = errors.New("data source unavailable")
+
 // Field describes a readable field.
 type Field struct {
 	Name string `json:"name"`
