@@ -35,6 +35,10 @@ const (
 	// exceed the reply timeout; set the SQS visibility timeout a little
 	// above it (5 minutes).
 	claimLease = handlers.WhatsAppReplyTimeout + time.Minute
+
+	// firstAttemptWait is the longest the workers wait at startup for every
+	// organization's first connection attempt.
+	firstAttemptWait = 20 * time.Second
 )
 
 func main() {
@@ -65,7 +69,6 @@ func main() {
 	for _, o := range orgs {
 		go o.Monitor(monitorCtx)
 	}
-	waitForFirstAttempts(orgs, 20*time.Second)
 
 	registry, err := app.NewRegistry(orgs)
 	if err != nil {
@@ -130,6 +133,11 @@ func main() {
 		consumerDone = make(chan struct{})
 		go func() {
 			defer close(consumerDone)
+			// The webhook takes messages at once; workers start once every
+			// organization has tried to connect, so early messages are not
+			// told "try later" just because their database was still
+			// connecting.
+			waitForFirstAttempts(consumerCtx, orgs, firstAttemptWait)
 			queue.Consume(consumerCtx, q, store, queue.ConsumerOptions{
 				Workers:     cfg.Workers,
 				PerOrgLimit: cfg.WorkersPerOrg,
@@ -138,6 +146,7 @@ func main() {
 		}()
 	} else {
 		log.Println("WhatsApp not configured; webhook disabled")
+		go waitForFirstAttempts(monitorCtx, orgs, firstAttemptWait)
 	}
 
 	srv := &http.Server{
@@ -179,11 +188,10 @@ func main() {
 	}
 }
 
-// waitForFirstAttempts gives every organization up to limit to make its
-// first connection attempt, so the service rarely starts answering before
-// its data sources are connected. It never fails: organizations still
-// unconnected keep retrying.
-func waitForFirstAttempts(orgs []*app.Org, limit time.Duration) {
+// waitForFirstAttempts waits until every organization has made its first
+// connection attempt, at most limit or until ctx is done, then logs the
+// organizations still unconnected (they keep retrying).
+func waitForFirstAttempts(ctx context.Context, orgs []*app.Org, limit time.Duration) {
 	deadline := time.After(limit)
 wait:
 	for _, o := range orgs {
@@ -191,11 +199,13 @@ wait:
 		case <-o.FirstAttempt():
 		case <-deadline:
 			break wait
+		case <-ctx.Done():
+			return
 		}
 	}
 	for _, o := range orgs {
 		if !o.Available() {
-			log.Printf("Organization %q: starting without its data source; its users are told to try later until it connects", o.ID)
+			log.Printf("Organization %q: running without its data source; its users are told to try later until it connects", o.ID)
 		}
 	}
 }
