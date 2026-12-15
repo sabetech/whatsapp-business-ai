@@ -55,9 +55,15 @@ variable "desired_count" {
 }
 
 variable "workers" {
-  description = "Messages each copy answers at once."
+  description = "Messages each copy answers at once. Answering is mostly waiting on the model and databases, so this can exceed the CPU count."
   type        = number
-  default     = 4
+  default     = 8
+}
+
+variable "workers_per_org" {
+  description = "How many of those workers one organization may use at once, so a slow organization cannot hold them all. 0 = half of workers (all of them with a single organization)."
+  type        = number
+  default     = 0
 }
 
 variable "cpu" {

@@ -70,12 +70,15 @@ func TestLoadQueueSettings(t *testing.T) {
 		"dynamo no table": {map[string]string{"DEDUPE": "dynamodb", "DEDUPE_TABLE": ""}, false},
 		"unknown queue":   {map[string]string{"QUEUE": "redis"}, false},
 		"bad workers":     {map[string]string{"WORKERS": "0"}, false},
+		"per org ok":      {map[string]string{"WORKERS": "4", "WORKERS_PER_ORG": "2"}, true},
+		"per org too big": {map[string]string{"WORKERS": "4", "WORKERS_PER_ORG": "5"}, false},
+		"per org zero":    {map[string]string{"WORKERS_PER_ORG": "0"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for k, v := range base {
 				t.Setenv(k, v)
 			}
-			for _, k := range []string{"QUEUE", "SQS_QUEUE_URL", "DEDUPE", "DEDUPE_TABLE", "WORKERS"} {
+			for _, k := range []string{"QUEUE", "SQS_QUEUE_URL", "DEDUPE", "DEDUPE_TABLE", "WORKERS", "WORKERS_PER_ORG"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tc.env {
@@ -97,7 +100,7 @@ func TestLoadOrgsJSON(t *testing.T) {
 		"data_source":{"type":"pocketbase","url":"http://pb","email":"a@b.c","password_env":"OPK_PW"}}]}`
 	for k, v := range map[string]string{
 		"ORGS_FILE": "", "ORGS_JSON": orgs, "OPENROUTER_API_KEY": "or", "OPENROUTER_MODEL": "m",
-		"OPK_KEY": "key", "OPK_PW": "pw", "QUEUE": "", "DEDUPE": "", "WORKERS": "",
+		"OPK_KEY": "key", "OPK_PW": "pw", "QUEUE": "", "DEDUPE": "", "WORKERS": "", "WORKERS_PER_ORG": "",
 		"LISTEN_HOST": "0.0.0.0",
 	} {
 		t.Setenv(k, v)
@@ -116,5 +119,24 @@ func TestLoadOrgsJSON(t *testing.T) {
 	t.Setenv("ORGS_FILE", "orgs.json")
 	if _, err := Load(); err == nil {
 		t.Error("ORGS_FILE and ORGS_JSON together were accepted")
+	}
+}
+
+func TestWorkersPerOrgDefault(t *testing.T) {
+	two := `{"orgs":[
+		{"id":"a","name":"A","chat_api_key_env":"KA","data_source":{"type":"pocketbase","url":"http://a","email":"a@b.c","password_env":"PW"}},
+		{"id":"b","name":"B","chat_api_key_env":"KB","data_source":{"type":"pocketbase","url":"http://b","email":"a@b.c","password_env":"PW"}}]}`
+	for k, v := range map[string]string{
+		"ORGS_FILE": "", "ORGS_JSON": two, "OPENROUTER_API_KEY": "or", "OPENROUTER_MODEL": "m",
+		"KA": "ka", "KB": "kb", "PW": "pw", "QUEUE": "", "DEDUPE": "", "WORKERS": "8", "WORKERS_PER_ORG": "",
+	} {
+		t.Setenv(k, v)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WorkersPerOrg != 4 {
+		t.Errorf("two organizations, 8 workers: WorkersPerOrg = %d, want 4", cfg.WorkersPerOrg)
 	}
 }

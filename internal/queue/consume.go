@@ -22,7 +22,14 @@ type ConsumerOptions struct {
 	// Lease is how long a claim on a message lasts; it should exceed the
 	// longest a Handler can take, and match the SQS visibility timeout.
 	Lease time.Duration
+	// PerOrgLimit is how many jobs of one organization (business number)
+	// run at once, so a slow organization cannot hold every worker. Its
+	// other jobs wait without holding a worker. 0 means Workers (no limit).
+	PerOrgLimit int
 }
+
+// maxPendingPerWorker bounds how many received jobs wait for a worker.
+const maxPendingPerWorker = 50
 
 // Consume receives jobs from q and runs handle for each message not
 // already answered, until ctx is done and q reports ErrClosed. It then
@@ -37,12 +44,22 @@ func Consume(ctx context.Context, q Queue, store dedupe.Store, opts ConsumerOpti
 		opts.Workers = 1
 	}
 
-	jobs := make(chan Delivery)
+	limit := opts.PerOrgLimit
+	if limit < 1 || limit > opts.Workers {
+		limit = opts.Workers
+	}
+	sched := newScheduler(limit, opts.Workers*maxPendingPerWorker)
+
 	var wg sync.WaitGroup
 	for range opts.Workers {
 		wg.Go(func() {
-			for d := range jobs {
+			for {
+				d, ok := sched.take()
+				if !ok {
+					return
+				}
 				process(d, store, opts.Lease, handle)
+				sched.finish(d)
 			}
 		})
 	}
@@ -65,11 +82,11 @@ func Consume(ctx context.Context, q Queue, store dedupe.Store, opts ConsumerOpti
 		backoff = time.Second
 
 		for _, d := range batch {
-			jobs <- d
+			sched.add(d)
 		}
 	}
 
-	close(jobs)
+	sched.close()
 	wg.Wait()
 }
 

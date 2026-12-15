@@ -53,6 +53,11 @@ type Config struct {
 	DedupeTable string
 	// Workers is how many messages are answered at once (WORKERS).
 	Workers int
+	// WorkersPerOrg is how many of those one organization may use at once
+	// (WORKERS_PER_ORG), so a slow organization cannot hold them all.
+	// Defaults to half the workers with several organizations, all of them
+	// with one.
+	WorkersPerOrg int
 
 	// Orgs are the organizations this service answers for.
 	Orgs []OrgConfig
@@ -193,6 +198,18 @@ func Load() (*Config, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	cfg.WorkersPerOrg = cfg.Workers
+	if len(cfg.Orgs) > 1 {
+		cfg.WorkersPerOrg = max(1, cfg.Workers/2)
+	}
+	if v := getEnv("WORKERS_PER_ORG", ""); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > cfg.Workers {
+			return nil, fmt.Errorf("WORKERS_PER_ORG must be a number from 1 to WORKERS (%d)", cfg.Workers)
+		}
+		cfg.WorkersPerOrg = n
 	}
 
 	for _, o := range cfg.Orgs {

@@ -101,7 +101,7 @@ func main() {
 			log.Fatalf("Set up message queue: %v", err)
 		}
 		memQueue, _ = q.(*queue.Memory)
-		log.Printf("Message queue: %s; duplicate check: %s; %d workers", q.Kind(), store.Kind(), cfg.Workers)
+		log.Printf("Message queue: %s; duplicate check: %s; %d workers, at most %d per organization", q.Kind(), store.Kind(), cfg.Workers, cfg.WorkersPerOrg)
 		if store.Kind() == "memory" && q.Kind() == "sqs" {
 			log.Printf("Warning: DEDUPE=memory is only safe with a single server; use DEDUPE=dynamodb when running several")
 		}
@@ -131,8 +131,9 @@ func main() {
 		go func() {
 			defer close(consumerDone)
 			queue.Consume(consumerCtx, q, store, queue.ConsumerOptions{
-				Workers: cfg.Workers,
-				Lease:   claimLease,
+				Workers:     cfg.Workers,
+				PerOrgLimit: cfg.WorkersPerOrg,
+				Lease:       claimLease,
 			}, wa.Process)
 		}()
 	} else {

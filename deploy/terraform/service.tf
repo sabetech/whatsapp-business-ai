@@ -1,7 +1,10 @@
 data "aws_caller_identity" "current" {}
 
 locals {
-  environment = merge(var.environment, {
+  # Set only when chosen; otherwise the server picks its default.
+  workers_per_org = { for k, v in { WORKERS_PER_ORG = tostring(var.workers_per_org) } : k => v if var.workers_per_org > 0 }
+
+  environment = merge(var.environment, local.workers_per_org, {
     LISTEN_HOST      = "0.0.0.0"
     PORT             = "8085"
     GIN_MODE         = "release"
