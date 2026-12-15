@@ -2,15 +2,37 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
 	"time"
 
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/app"
 	"opk-whatsapp-ai/internal/config"
+	"opk-whatsapp-ai/internal/dedupe"
 	"opk-whatsapp-ai/internal/handlers"
 	"opk-whatsapp-ai/internal/llm"
+	"opk-whatsapp-ai/internal/queue"
+)
+
+const (
+	// shutdownGrace is how long a stopping server keeps answering messages
+	// it already accepted. Keep it under the platform's stop timeout (ECS
+	// default 30s). Jobs still unanswered after it stay in SQS; with the
+	// memory queue they are lost.
+	shutdownGrace = 25 * time.Second
+
+	// claimLease is how long a worker's claim on a message lasts. It must
+	// exceed the reply timeout; set the SQS visibility timeout a little
+	// above it (5 minutes).
+	claimLease = handlers.WhatsAppReplyTimeout + time.Minute
 )
 
 func main() {
@@ -18,6 +40,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("Load configuration: %v", err)
 	}
+
+	stop, cancelSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancelSignals()
 
 	llmClient := llm.NewClient(cfg.OpenRouterAPIKey, cfg.OpenRouterBaseURL, cfg.OpenRouterModel)
 
@@ -54,7 +79,24 @@ func main() {
 		return handlers.ChatOrg{ID: o.ID, Agent: o.Agent}, true
 	}).RegisterRoutes(router)
 
+	var (
+		consumerDone = make(chan struct{})
+		stopConsumer = func() {}
+		memQueue     *queue.Memory
+	)
+	close(consumerDone) // replaced below when WhatsApp runs
+
 	if cfg.WhatsAppEnabled {
+		q, store, err := buildQueue(cfg)
+		if err != nil {
+			log.Fatalf("Set up message queue: %v", err)
+		}
+		memQueue, _ = q.(*queue.Memory)
+		log.Printf("Message queue: %s; duplicate check: %s; %d workers", q.Kind(), store.Kind(), cfg.Workers)
+		if store.Kind() == "memory" && q.Kind() == "sqs" {
+			log.Printf("Warning: DEDUPE=memory is only safe with a single server; use DEDUPE=dynamodb when running several")
+		}
+
 		waOrgs := map[string]handlers.WhatsAppOrg{}
 		for _, o := range registry.All() {
 			if o.WhatsApp == nil {
@@ -68,15 +110,93 @@ func main() {
 			}
 			log.Printf("Organization %q: WhatsApp number %s", o.ID, o.PhoneNumberID)
 		}
-		handlers.NewWhatsAppHandler(waOrgs, cfg.WhatsAppVerifyToken, cfg.WhatsAppAppSecret).RegisterRoutes(router)
+		wa := handlers.NewWhatsAppHandler(waOrgs, q, cfg.WhatsAppVerifyToken, cfg.WhatsAppAppSecret)
+		wa.RegisterRoutes(router)
 		log.Println("WhatsApp webhook enabled at /webhook/whatsapp")
+
+		consumerCtx, cancel := context.WithCancel(context.Background())
+		stopConsumer = cancel
+		consumerDone = make(chan struct{})
+		go func() {
+			defer close(consumerDone)
+			queue.Consume(consumerCtx, q, store, queue.ConsumerOptions{
+				Workers: cfg.Workers,
+				Lease:   claimLease,
+			}, wa.Process)
+		}()
 	} else {
 		log.Println("WhatsApp not configured; webhook disabled")
 	}
 
-	log.Printf("%s server starting on port %s with %d organization(s)", cfg.AgentName, cfg.Port, len(orgs))
-
-	if err := router.Run("127.0.0.1:" + cfg.Port); err != nil {
-		log.Fatalf("Failed to start server: %v", err)
+	srv := &http.Server{
+		Addr:              "127.0.0.1:" + cfg.Port,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
 	}
+
+	go func() {
+		log.Printf("%s server starting on port %s with %d organization(s)", cfg.AgentName, cfg.Port, len(orgs))
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Failed to start server: %v", err)
+		}
+	}()
+
+	<-stop.Done()
+	log.Println("Shutting down: no longer accepting requests")
+
+	deadline := time.Now().Add(shutdownGrace)
+	shutdownCtx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+
+	// Stop taking webhooks first, so nothing new is queued, then let the
+	// workers finish what was already accepted.
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("HTTP shutdown: %v", err)
+	}
+	stopConsumer()
+
+	select {
+	case <-consumerDone:
+		log.Println("Shutdown complete")
+	case <-shutdownCtx.Done():
+		left := 0
+		if memQueue != nil {
+			left = memQueue.Len()
+		}
+		log.Printf("Shutdown grace period ended with messages still in progress (%d waiting in the memory queue are lost)", left)
+	}
+}
+
+// buildQueue creates the message queue and duplicate store from the
+// configuration.
+func buildQueue(cfg *config.Config) (queue.Queue, dedupe.Store, error) {
+	var (
+		q     queue.Queue
+		store dedupe.Store
+	)
+
+	if cfg.Queue == "sqs" || cfg.Dedupe == "dynamodb" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// Region and credentials come from the standard AWS sources
+		// (AWS_REGION, the ECS task role, ~/.aws, ...).
+		awsCfg, err := awsconfig.LoadDefaultConfig(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		if cfg.Queue == "sqs" {
+			q = queue.NewSQS(sqs.NewFromConfig(awsCfg), cfg.SQSQueueURL)
+		}
+		if cfg.Dedupe == "dynamodb" {
+			store = dedupe.NewDynamoDB(dynamodb.NewFromConfig(awsCfg), cfg.DedupeTable)
+		}
+	}
+
+	if q == nil {
+		q = queue.NewMemory(1000)
+	}
+	if store == nil {
+		store = dedupe.NewMemory()
+	}
+	return q, store, nil
 }

@@ -10,10 +10,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/agent"
+	"opk-whatsapp-ai/internal/dedupe"
+	"opk-whatsapp-ai/internal/queue"
 	"opk-whatsapp-ai/internal/users"
 )
 
@@ -76,16 +79,42 @@ func textWebhookTo(phoneNumberID, from, id, text string) string {
 		"messages":[{"from":"` + from + `","id":"` + id + `","timestamp":"1","type":"text","text":{"body":"` + text + `"}}]}}]}]}`
 }
 
-func setup() (*gin.Engine, *WhatsAppHandler, *fakeMessenger, *fakeAgent) {
+// testHandler runs the webhook with the real memory queue and duplicate
+// check; Wait answers everything queued so far.
+type testHandler struct {
+	*WhatsAppHandler
+	q     *queue.Memory
+	store *dedupe.Memory
+}
+
+func newTestHandler(orgs map[string]WhatsAppOrg) (*gin.Engine, *testHandler) {
 	gin.SetMode(gin.TestMode)
+	q := queue.NewMemory(100)
+	h := &testHandler{
+		WhatsAppHandler: NewWhatsAppHandler(orgs, q, "verify-me", testSecret),
+		q:               q,
+		store:           dedupe.NewMemory(),
+	}
+	r := gin.New()
+	h.RegisterRoutes(r)
+	return r, h
+}
+
+// Wait drains the queue: with a cancelled context, Consume answers every
+// queued job and returns.
+func (h *testHandler) Wait() {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	queue.Consume(ctx, h.q, h.store, queue.ConsumerOptions{Workers: 2, Lease: time.Minute}, h.Process)
+}
+
+func setup() (*gin.Engine, *testHandler, *fakeMessenger, *fakeAgent) {
 	m := &fakeMessenger{}
 	a := &fakeAgent{}
 	u := fakeUsers{"233241234567": {ID: "u1", Name: "Ama", Role: "sales_manager"}}
-	h := NewWhatsAppHandler(map[string]WhatsAppOrg{
+	r, h := newTestHandler(map[string]WhatsAppOrg{
 		"pn": {ID: "opk", Messenger: m, Users: u, Agent: a},
-	}, "verify-me", testSecret)
-	r := gin.New()
-	h.RegisterRoutes(r)
+	})
 	return r, h, m, a
 }
 
@@ -142,7 +171,10 @@ func TestWhatsAppRegisteredUserGetsAnswer(t *testing.T) {
 	if code := post(r, body, sign(body)); code != http.StatusOK {
 		t.Fatalf("status %d", code)
 	}
-	// Duplicate delivery must be ignored.
+	// Duplicate delivery must be ignored, whether it arrives before or
+	// after the first copy was answered.
+	post(r, body, sign(body))
+	h.Wait()
 	post(r, body, sign(body))
 	h.Wait()
 
@@ -190,17 +222,14 @@ func TestWhatsAppIgnoresOtherBusinessNumbers(t *testing.T) {
 // Two organizations on one service: each business number reaches only its
 // own organization's users, agent and sender.
 func TestWhatsAppRoutesByBusinessNumber(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	opkM, opkA := &fakeMessenger{}, &fakeAgent{}
 	schM, schA := &fakeMessenger{}, &fakeAgent{}
-	h := NewWhatsAppHandler(map[string]WhatsAppOrg{
+	r, h := newTestHandler(map[string]WhatsAppOrg{
 		"pn-opk": {ID: "opk", Messenger: opkM, Agent: opkA,
 			Users: fakeUsers{"233241234567": {ID: "u1", Name: "Ama", Role: "sales_manager"}}},
 		"pn-school": {ID: "school", Messenger: schM, Agent: schA,
 			Users: fakeUsers{"233209999999": {ID: "p1", Name: "Kofi", Role: "parent"}}},
-	}, "verify-me", testSecret)
-	r := gin.New()
-	h.RegisterRoutes(r)
+	})
 
 	send := func(pn, from, id string) {
 		body := textWebhookTo(pn, from, id, "hello")
@@ -226,5 +255,22 @@ func TestWhatsAppRoutesByBusinessNumber(t *testing.T) {
 	}
 	if got := opkM.sent["233209999999"]; len(got) != 0 {
 		t.Errorf("OPK number sent to the parent: %v", got)
+	}
+}
+
+// A full queue must make the webhook fail so Meta delivers it again.
+func TestWhatsAppQueueFullAsksMetaToRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	h := NewWhatsAppHandler(map[string]WhatsAppOrg{"pn": {ID: "opk"}}, queue.NewMemory(1), "verify-me", testSecret)
+	r := gin.New()
+	h.RegisterRoutes(r)
+
+	first := textWebhook("233241234567", "wamid.q1", "one")
+	second := textWebhook("233241234567", "wamid.q2", "two")
+	if code := post(r, first, sign(first)); code != http.StatusOK {
+		t.Fatalf("first: %d", code)
+	}
+	if code := post(r, second, sign(second)); code != http.StatusServiceUnavailable {
+		t.Errorf("second (queue full): %d, want 503", code)
 	}
 }

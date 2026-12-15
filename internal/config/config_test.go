@@ -52,3 +52,41 @@ func TestLoadLegacyWhatsAppNeedsAppSecret(t *testing.T) {
 		t.Error("WhatsApp without an app secret was accepted")
 	}
 }
+
+func TestLoadQueueSettings(t *testing.T) {
+	base := map[string]string{
+		"ORGS_FILE": "", "OPENROUTER_API_KEY": "or", "OPENROUTER_MODEL": "m",
+		"CHAT_API_KEY": "chat", "POCKETBASE_URL": "http://pb", "POCKETBASE_EMAIL": "a@b.c",
+		"POCKETBASE_PASSWORD": "pw", "WHATSAPP_PHONE_NUMBER_ID": "", "WHATSAPP_ACCESS_TOKEN": "",
+	}
+	for name, tc := range map[string]struct {
+		env map[string]string
+		ok  bool
+	}{
+		"defaults":        {map[string]string{"QUEUE": "", "DEDUPE": "", "WORKERS": ""}, true},
+		"sqs with url":    {map[string]string{"QUEUE": "sqs", "SQS_QUEUE_URL": "https://q"}, true},
+		"sqs without url": {map[string]string{"QUEUE": "sqs", "SQS_QUEUE_URL": ""}, false},
+		"dynamo no table": {map[string]string{"DEDUPE": "dynamodb", "DEDUPE_TABLE": ""}, false},
+		"unknown queue":   {map[string]string{"QUEUE": "redis"}, false},
+		"bad workers":     {map[string]string{"WORKERS": "0"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range base {
+				t.Setenv(k, v)
+			}
+			for _, k := range []string{"QUEUE", "SQS_QUEUE_URL", "DEDUPE", "DEDUPE_TABLE", "WORKERS"} {
+				t.Setenv(k, "")
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			cfg, err := Load()
+			if (err == nil) != tc.ok {
+				t.Fatalf("err = %v, want ok=%v", err, tc.ok)
+			}
+			if name == "defaults" && (cfg.Queue != "memory" || cfg.Dedupe != "memory" || cfg.Workers != 4) {
+				t.Errorf("defaults = %s %s %d", cfg.Queue, cfg.Dedupe, cfg.Workers)
+			}
+		})
+	}
+}

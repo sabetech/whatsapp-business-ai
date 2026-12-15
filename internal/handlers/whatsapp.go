@@ -9,22 +9,23 @@ import (
 	"log"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/agent"
 	"opk-whatsapp-ai/internal/phone"
+	"opk-whatsapp-ai/internal/queue"
 	"opk-whatsapp-ai/internal/users"
 	"opk-whatsapp-ai/internal/whatsapp"
 )
 
 const (
-	maxWebhookBody       = 1 << 20
-	maxWhatsAppMessage   = 4000
-	whatsAppReplyTimeout = 3 * time.Minute
-	maxConcurrentReplies = 4
+	maxWebhookBody     = 1 << 20
+	maxWhatsAppMessage = 4000
+	// WhatsAppReplyTimeout bounds answering one message. The queue lease
+	// (and SQS visibility timeout) must be longer.
+	WhatsAppReplyTimeout = 3 * time.Minute
 )
 
 // Replies sent to users.
@@ -60,31 +61,32 @@ type WhatsAppOrg struct {
 	Agent     Responder
 }
 
+// Enqueuer stores incoming messages until a worker answers them.
+type Enqueuer interface {
+	Enqueue(ctx context.Context, job queue.Job) error
+}
+
 // WhatsAppHandler receives WhatsApp Cloud API webhooks for every
-// organization's business number and replies to messages from each
-// organization's registered users.
+// organization's business number. The webhook only verifies and enqueues
+// messages; workers call Process to answer them (see queue.Consume).
 type WhatsAppHandler struct {
 	// orgs maps a business number's phone number ID to its organization.
 	// Messages sent to a number not listed here are ignored.
 	orgs        map[string]WhatsAppOrg
+	queue       Enqueuer
 	verifyToken string
 	appSecret   []byte
-
-	seen *seenSet
-	sem  chan struct{}
-	wg   sync.WaitGroup
 }
 
 // NewWhatsAppHandler creates the webhook handler. orgs maps each business
 // number's phone number ID to its organization; the verify token and app
 // secret belong to the single Meta app that receives all their webhooks.
-func NewWhatsAppHandler(orgs map[string]WhatsAppOrg, verifyToken, appSecret string) *WhatsAppHandler {
+func NewWhatsAppHandler(orgs map[string]WhatsAppOrg, q Enqueuer, verifyToken, appSecret string) *WhatsAppHandler {
 	return &WhatsAppHandler{
 		orgs:        orgs,
+		queue:       q,
 		verifyToken: verifyToken,
 		appSecret:   []byte(appSecret),
-		seen:        newSeenSet(time.Hour),
-		sem:         make(chan struct{}, maxConcurrentReplies),
 	}
 }
 
@@ -106,8 +108,10 @@ func (h *WhatsAppHandler) Verify(c *gin.Context) {
 	c.String(http.StatusOK, c.Query("hub.challenge"))
 }
 
-// Receive validates the webhook signature, acknowledges immediately, and
-// processes each new message in the background.
+// Receive validates the webhook signature, enqueues each message sent to a
+// known business number, and answers 200. If a message cannot be enqueued
+// it answers 503 so Meta delivers the webhook again (duplicates are dropped
+// by the workers).
 func (h *WhatsAppHandler) Receive(c *gin.Context) {
 	body, err := io.ReadAll(io.LimitReader(c.Request.Body, maxWebhookBody))
 	if err != nil {
@@ -128,38 +132,40 @@ func (h *WhatsAppHandler) Receive(c *gin.Context) {
 	}
 
 	for _, in := range payload.IncomingMessages() {
-		// The business number the message was sent to decides the
-		// organization; the sender has no say in it.
-		org, ok := h.orgs[in.PhoneNumberID]
-		if !ok {
+		if _, ok := h.orgs[in.PhoneNumberID]; !ok {
 			log.Printf("whatsapp: ignoring message for unknown business number %s", in.PhoneNumberID)
 			continue
 		}
-
-		msg := in.Message
-		// Meta retries deliveries; process each message ID once.
-		if msg.ID == "" || !h.seen.add(msg.ID) {
+		if in.Message.ID == "" {
 			continue
 		}
 
-		h.wg.Add(1)
-		go func(org WhatsAppOrg, msg whatsapp.Message) {
-			defer h.wg.Done()
-			h.sem <- struct{}{}
-			defer func() { <-h.sem }()
-			h.handleMessage(org, msg)
-		}(org, msg)
+		job := queue.Job{PhoneNumberID: in.PhoneNumberID, Message: in.Message}
+		if err := h.queue.Enqueue(c.Request.Context(), job); err != nil {
+			log.Printf("whatsapp: enqueue message %s failed: %v", in.Message.ID, err)
+			c.Status(http.StatusServiceUnavailable)
+			return
+		}
 	}
 
 	c.Status(http.StatusOK)
 }
 
-// Wait blocks until in-flight messages finish (used in tests and shutdown).
-func (h *WhatsAppHandler) Wait() { h.wg.Wait() }
+// Process answers one queued message. The business number the message was
+// sent to decides the organization; the sender has no say in it.
+func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
+	org, ok := h.orgs[job.PhoneNumberID]
+	if !ok {
+		// The number was removed from the configuration after the message
+		// was queued.
+		log.Printf("whatsapp: dropping queued message %s for unknown business number %s", job.Message.ID, job.PhoneNumberID)
+		return
+	}
 
-func (h *WhatsAppHandler) handleMessage(org WhatsAppOrg, msg whatsapp.Message) {
-	ctx, cancel := context.WithTimeout(context.Background(), whatsAppReplyTimeout)
+	ctx, cancel := context.WithTimeout(ctx, WhatsAppReplyTimeout)
 	defer cancel()
+
+	msg := job.Message
 
 	from := msg.From
 	masked := phone.Mask(from)
@@ -218,37 +224,4 @@ func (h *WhatsAppHandler) handleMessage(org WhatsAppOrg, msg whatsapp.Message) {
 	}
 
 	reply(answer)
-}
-
-// seenSet remembers message IDs for a while to drop duplicate deliveries.
-type seenSet struct {
-	mu  sync.Mutex
-	ttl time.Duration
-	ids map[string]time.Time
-}
-
-func newSeenSet(ttl time.Duration) *seenSet {
-	return &seenSet{ttl: ttl, ids: map[string]time.Time{}}
-}
-
-// add records id and reports whether it was new.
-func (s *seenSet) add(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := time.Now()
-	if t, ok := s.ids[id]; ok && now.Sub(t) < s.ttl {
-		return false
-	}
-
-	if len(s.ids) > 1000 {
-		for k, t := range s.ids {
-			if now.Sub(t) >= s.ttl {
-				delete(s.ids, k)
-			}
-		}
-	}
-
-	s.ids[id] = now
-	return true
 }

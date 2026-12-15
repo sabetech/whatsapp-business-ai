@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,6 +37,19 @@ type Config struct {
 	WhatsAppAppSecret   string
 	WhatsAppVerifyToken string
 	WhatsAppAPIVersion  string
+
+	// Queue holds incoming WhatsApp messages until a worker answers them
+	// (QUEUE): "memory" (default; one server, survives graceful restarts
+	// only) or "sqs" (SQS_QUEUE_URL).
+	Queue       string
+	SQSQueueURL string
+	// Dedupe records answered messages so none is answered twice (DEDUPE):
+	// "memory" (default; one server, forgotten on restart) or "dynamodb"
+	// (DEDUPE_TABLE). Use dynamodb whenever more than one server runs.
+	Dedupe      string
+	DedupeTable string
+	// Workers is how many messages are answered at once (WORKERS).
+	Workers int
 
 	// Orgs are the organizations this service answers for.
 	Orgs []OrgConfig
@@ -104,6 +118,36 @@ func Load() (*Config, error) {
 		WhatsAppAppSecret:   getEnv("WHATSAPP_APP_SECRET", ""),
 		WhatsAppVerifyToken: getEnv("WHATSAPP_VERIFY_TOKEN", ""),
 		WhatsAppAPIVersion:  getEnv("WHATSAPP_API_VERSION", "v24.0"),
+		Queue:               strings.ToLower(getEnv("QUEUE", "memory")),
+		SQSQueueURL:         getEnv("SQS_QUEUE_URL", ""),
+		Dedupe:              strings.ToLower(getEnv("DEDUPE", "memory")),
+		DedupeTable:         getEnv("DEDUPE_TABLE", ""),
+	}
+
+	workers, err := strconv.Atoi(getEnv("WORKERS", "4"))
+	if err != nil || workers < 1 || workers > 100 {
+		return nil, fmt.Errorf("WORKERS must be a number from 1 to 100")
+	}
+	cfg.Workers = workers
+
+	switch cfg.Queue {
+	case "memory":
+	case "sqs":
+		if cfg.SQSQueueURL == "" {
+			return nil, fmt.Errorf("missing required configuration: SQS_QUEUE_URL (QUEUE=sqs)")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported QUEUE %q: use memory or sqs", cfg.Queue)
+	}
+
+	switch cfg.Dedupe {
+	case "memory":
+	case "dynamodb":
+		if cfg.DedupeTable == "" {
+			return nil, fmt.Errorf("missing required configuration: DEDUPE_TABLE (DEDUPE=dynamodb)")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported DEDUPE %q: use memory or dynamodb", cfg.Dedupe)
 	}
 
 	required := map[string]string{
@@ -114,7 +158,6 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	var err error
 	if path := getEnv("ORGS_FILE", ""); path != "" {
 		cfg.Orgs, err = LoadOrgsFile(path, os.LookupEnv)
 	} else {
