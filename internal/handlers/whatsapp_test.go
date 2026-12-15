@@ -61,6 +61,11 @@ func (f *fakeAgent) RunForCaller(_ context.Context, msg string, c agent.Caller) 
 	return "answer to: " + msg, nil
 }
 
+// agentFor answers every user with a.
+func agentFor(a Responder) func(*users.User) (Responder, error) {
+	return func(*users.User) (Responder, error) { return a, nil }
+}
+
 const testSecret = "app-secret"
 
 func sign(body string) string {
@@ -113,7 +118,7 @@ func setup() (*gin.Engine, *testHandler, *fakeMessenger, *fakeAgent) {
 	a := &fakeAgent{}
 	u := fakeUsers{"233241234567": {ID: "u1", Name: "Ama", Role: "sales_manager"}}
 	r, h := newTestHandler(map[string]WhatsAppOrg{
-		"pn": {ID: "opk", Messenger: m, Users: u, Agent: a},
+		"pn": {ID: "opk", Messenger: m, Users: u, AgentFor: agentFor(a)},
 	})
 	return r, h, m, a
 }
@@ -225,9 +230,9 @@ func TestWhatsAppRoutesByBusinessNumber(t *testing.T) {
 	opkM, opkA := &fakeMessenger{}, &fakeAgent{}
 	schM, schA := &fakeMessenger{}, &fakeAgent{}
 	r, h := newTestHandler(map[string]WhatsAppOrg{
-		"pn-opk": {ID: "opk", Messenger: opkM, Agent: opkA,
+		"pn-opk": {ID: "opk", Messenger: opkM, AgentFor: agentFor(opkA),
 			Users: fakeUsers{"233241234567": {ID: "u1", Name: "Ama", Role: "sales_manager"}}},
-		"pn-school": {ID: "school", Messenger: schM, Agent: schA,
+		"pn-school": {ID: "school", Messenger: schM, AgentFor: agentFor(schA),
 			Users: fakeUsers{"233209999999": {ID: "p1", Name: "Kofi", Role: "parent"}}},
 	})
 
@@ -272,5 +277,25 @@ func TestWhatsAppQueueFullAsksMetaToRetry(t *testing.T) {
 	}
 	if code := post(r, second, sign(second)); code != http.StatusServiceUnavailable {
 		t.Errorf("second (queue full): %d, want 503", code)
+	}
+}
+
+// A registered user the organization refuses (e.g. a staff role that is not
+// allowed) gets the not-registered reply and no agent runs.
+func TestWhatsAppNotPermittedUser(t *testing.T) {
+	m := &fakeMessenger{}
+	r, h := newTestHandler(map[string]WhatsAppOrg{
+		"pn": {ID: "school", Messenger: m,
+			Users: fakeUsers{"233241234567": {ID: "staff:2", Role: "Driver", Kind: users.KindStaff}},
+			AgentFor: func(*users.User) (Responder, error) {
+				return nil, users.ErrNotPermitted
+			}},
+	})
+	body := textWebhook("233241234567", "wamid.np", "fees for class 1?")
+	post(r, body, sign(body))
+	h.Wait()
+
+	if got := m.sent["233241234567"]; len(got) != 1 || got[0] != msgNotRegistered {
+		t.Errorf("sent = %v", got)
 	}
 }

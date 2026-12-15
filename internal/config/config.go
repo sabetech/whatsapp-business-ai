@@ -67,11 +67,24 @@ type OrgConfig struct {
 	Profile string
 
 	// DataSource is the backend holding the organization's data:
-	// "pocketbase".
+	// "pocketbase" or "mysql".
 	DataSource         string
 	PocketBaseURL      string
 	PocketBaseEmail    string
 	PocketBasePassword string
+
+	// MySQL connection, when DataSource is "mysql". Use a read-only user.
+	MySQLHost     string
+	MySQLPort     int
+	MySQLDatabase string
+	MySQLUser     string
+	MySQLPassword string
+	// MySQLTLS is "", "true", "skip-verify" or "preferred".
+	MySQLTLS string
+
+	// StaffRoles are the role names (profile "smartschool") whose staff may
+	// use the assistant. Empty: staff are not served; parents still are.
+	StaffRoles []string
 
 	// AllowedCollections restricts which collections (tables) the agent may
 	// read. Empty means every non-system collection.

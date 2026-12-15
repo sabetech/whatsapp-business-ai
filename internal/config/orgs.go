@@ -49,12 +49,19 @@ type orgEntry struct {
 	AllowedCollections []string `json:"allowed_collections"`
 	DeniedCollections  []string `json:"denied_collections"`
 	ChatAPIKeyEnv      string   `json:"chat_api_key_env"`
+	StaffRoles         []string `json:"staff_roles"`
 
 	DataSource struct {
 		Type        string `json:"type"`
 		URL         string `json:"url"`
 		Email       string `json:"email"`
 		PasswordEnv string `json:"password_env"`
+		// MySQL
+		Host     string `json:"host"`
+		Port     int    `json:"port"`
+		Database string `json:"database"`
+		User     string `json:"user"`
+		TLS      string `json:"tls"`
 	} `json:"data_source"`
 
 	WhatsApp *struct {
@@ -134,6 +141,7 @@ func ParseOrgs(data []byte, lookup LookupFunc) ([]OrgConfig, error) {
 			DeniedCollections:  e.DeniedCollections,
 			Currency:           strings.ToUpper(strings.TrimSpace(e.Currency)),
 			DefaultCountryCode: strings.TrimPrefix(strings.TrimSpace(e.CountryCode), "+"),
+			StaffRoles:         e.StaffRoles,
 		}
 		if org.Name == "" {
 			org.Name = org.ID
@@ -162,10 +170,28 @@ func ParseOrgs(data []byte, lookup LookupFunc) ([]OrgConfig, error) {
 			if org.PocketBasePassword, err = secret(e.ID, "data_source.password_env", e.DataSource.PasswordEnv, true); err != nil {
 				return nil, err
 			}
+		case "mysql":
+			ds := e.DataSource
+			org.MySQLHost = strings.TrimSpace(ds.Host)
+			org.MySQLPort = ds.Port
+			org.MySQLDatabase = strings.TrimSpace(ds.Database)
+			org.MySQLUser = strings.TrimSpace(ds.User)
+			org.MySQLTLS = strings.ToLower(strings.TrimSpace(ds.TLS))
+			if org.MySQLHost == "" || org.MySQLDatabase == "" || org.MySQLUser == "" {
+				return nil, fmt.Errorf("organization %q: mysql data_source needs host, database and user", e.ID)
+			}
+			switch org.MySQLTLS {
+			case "", "false", "true", "skip-verify", "preferred":
+			default:
+				return nil, fmt.Errorf("organization %q: data_source.tls must be true, false, skip-verify or preferred", e.ID)
+			}
+			if org.MySQLPassword, err = secret(e.ID, "data_source.password_env", e.DataSource.PasswordEnv, true); err != nil {
+				return nil, err
+			}
 		case "":
 			return nil, fmt.Errorf("organization %q: data_source.type is required", e.ID)
 		default:
-			return nil, fmt.Errorf("organization %q: unsupported data_source.type %q: use pocketbase", e.ID, org.DataSource)
+			return nil, fmt.Errorf("organization %q: unsupported data_source.type %q: use pocketbase or mysql", e.ID, org.DataSource)
 		}
 
 		if org.ChatAPIKey, err = secret(e.ID, "chat_api_key_env", e.ChatAPIKeyEnv, false); err != nil {

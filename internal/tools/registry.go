@@ -80,3 +80,9 @@ func (r *Registry) Execute(
 
 	return tool.Handler(ctx, arguments)
 }
+
+// New builds a tool from its name, description, JSON Schema parameters and
+// handler (for tool sets defined in other packages).
+func New(name, description, parameters string, handler Handler) Tool {
+	return newTool(name, description, parameters, handler)
+}

@@ -62,8 +62,9 @@ func (a *Access) Check(name string) error {
 }
 
 // sensitivePattern matches field names whose values must never reach the
-// model: credentials, tokens and secrets.
-var sensitivePattern = regexp.MustCompile(`(?i)(password|passwd|token|secret|api_?key|app_?key|salt|verification_code|(^|_)otp($|_))`)
+// model: credentials, tokens and secrets, and national ID and bank account
+// numbers.
+var sensitivePattern = regexp.MustCompile(`(?i)(password|passwd|token|secret|api_?key|app_?key|saas_key|salt|verification_code|(^|_)otp($|_)|bank_account|account_no|ifsc|adhar|aadhaar|samagra|national_id|identification_no|biometric_device_data)`)
 
 var sensitiveExact = map[string]bool{
 	"email": true,

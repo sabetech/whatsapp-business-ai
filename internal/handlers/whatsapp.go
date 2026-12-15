@@ -53,12 +53,15 @@ type Responder interface {
 }
 
 // WhatsAppOrg is what the handler needs from one organization: its own
-// sender, user directory and agent.
+// sender, user directory, and the agent that answers each user.
 type WhatsAppOrg struct {
 	ID        string
 	Messenger Messenger
 	Users     UserFinder
-	Agent     Responder
+	// AgentFor returns the agent for a registered user (for a school
+	// parent, one limited to their children). users.ErrNotPermitted
+	// refuses the user.
+	AgentFor func(u *users.User) (Responder, error)
 }
 
 // Enqueuer stores incoming messages until a worker answers them.
@@ -210,9 +213,21 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 		return
 	}
 
+	responder, err := org.AgentFor(user)
+	switch {
+	case errors.Is(err, users.ErrNotPermitted):
+		log.Printf("whatsapp[%s]: user %s (%s) is not permitted", org.ID, user.ID, user.Role)
+		reply(msgNotRegistered)
+		return
+	case err != nil:
+		log.Printf("whatsapp[%s]: choose agent for %s: %v", org.ID, user.ID, err)
+		reply(msgFailed)
+		return
+	}
+
 	log.Printf("whatsapp[%s]: message %s from user %s (%s)", org.ID, msg.ID, user.ID, user.Role)
 
-	answer, err := org.Agent.RunForCaller(ctx, text, agent.Caller{
+	answer, err := responder.RunForCaller(ctx, text, agent.Caller{
 		Name:    user.Name,
 		Role:    user.Role,
 		Channel: "whatsapp",

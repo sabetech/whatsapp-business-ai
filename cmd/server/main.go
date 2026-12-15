@@ -20,6 +20,7 @@ import (
 	"opk-whatsapp-ai/internal/handlers"
 	"opk-whatsapp-ai/internal/llm"
 	"opk-whatsapp-ai/internal/queue"
+	"opk-whatsapp-ai/internal/users"
 )
 
 const (
@@ -106,7 +107,9 @@ func main() {
 				ID:        o.ID,
 				Messenger: o.WhatsApp,
 				Users:     o.Users,
-				Agent:     o.Agent,
+				AgentFor: func(u *users.User) (handlers.Responder, error) {
+					return o.AgentFor(u)
+				},
 			}
 			log.Printf("Organization %q: WhatsApp number %s", o.ID, o.PhoneNumberID)
 		}

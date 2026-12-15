@@ -36,12 +36,12 @@ func TestAccess(t *testing.T) {
 }
 
 func TestSensitiveFields(t *testing.T) {
-	for _, name := range []string{"password", "passwordHash", "tokenKey", "email", "api_key", "app_secret", "verification_code", "otp"} {
+	for _, name := range []string{"password", "passwordHash", "tokenKey", "email", "api_key", "app_secret", "verification_code", "otp", "bank_account_no", "ifsc_code", "adhar_no", "samagra_id", "saas_key", "national_identification_no", "biometric_device_data", "parent_app_key"} {
 		if !IsSensitiveField(name) {
 			t.Errorf("%q should be sensitive", name)
 		}
 	}
-	for _, name := range []string{"name", "total_amount", "guardian_phone", "hotpot", "status"} {
+	for _, name := range []string{"name", "total_amount", "guardian_phone", "hotpot", "status", "admission_no", "roll_no", "bank_name", "amount_detail"} {
 		if IsSensitiveField(name) {
 			t.Errorf("%q should not be sensitive", name)
 		}

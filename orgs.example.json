@@ -18,6 +18,34 @@
         "phone_number_id": "REPLACE_WITH_OPK_PHONE_NUMBER_ID",
         "access_token_env": "OPK_WHATSAPP_ACCESS_TOKEN"
       }
+    },
+    {
+      "id": "school",
+      "name": "Example School",
+      "profile": "smartschool",
+      "currency": "GHS",
+      "timezone": "Africa/Accra",
+      "country_code": "233",
+      "staff_roles": [
+        "Super Admin",
+        "Admin",
+        "Teacher",
+        "Accountant"
+      ],
+      "chat_api_key_env": "SCHOOL_CHAT_API_KEY",
+      "data_source": {
+        "type": "mysql",
+        "host": "db.example-school.com",
+        "port": 3306,
+        "database": "smartschool",
+        "user": "assistant_readonly",
+        "password_env": "SCHOOL_MYSQL_PASSWORD",
+        "tls": "true"
+      },
+      "whatsapp": {
+        "phone_number_id": "REPLACE_WITH_SCHOOL_PHONE_NUMBER_ID",
+        "access_token_env": "SCHOOL_WHATSAPP_ACCESS_TOKEN"
+      }
     }
   ]
 }

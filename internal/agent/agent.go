@@ -19,6 +19,8 @@ type Agent struct {
 	loc          *time.Location
 	currency     string
 	instructions string
+	// core replaces the default core prompt when set.
+	core string
 }
 
 // New creates an agent. instructions is the business-specific part of the
@@ -35,6 +37,15 @@ func New(llmClient *llm.Client, registry *tools.Registry, loc *time.Location, cu
 		currency:     currency,
 		instructions: instructions,
 	}
+}
+
+// NewWithCore creates an agent whose core prompt (how to behave and use the
+// tools) is core instead of the default one for business data tools, e.g.
+// for a parent who only has a few purpose-built tools.
+func NewWithCore(llmClient *llm.Client, registry *tools.Registry, loc *time.Location, currency, core, instructions string) *Agent {
+	a := New(llmClient, registry, loc, currency, instructions)
+	a.core = core
+	return a
 }
 
 // Caller describes who is asking and through which channel.
@@ -54,7 +65,7 @@ func (a *Agent) RunForCaller(ctx context.Context, userMessage string, caller Cal
 	messages := []llm.Message{
 		{
 			Role:    "system",
-			Content: buildSystemPrompt(time.Now().In(a.loc), a.currency, a.instructions) + callerPrompt(caller),
+			Content: buildSystemPrompt(a.core, time.Now().In(a.loc), a.currency, a.instructions) + callerPrompt(caller),
 		},
 		{
 			Role:    "user",
@@ -123,4 +134,14 @@ func (a *Agent) RunForCaller(ctx context.Context, userMessage string, caller Cal
 	}
 
 	return "", fmt.Errorf("agent exceeded maximum tool-calling rounds")
+}
+
+// ToolNames lists the tools the agent can call.
+func (a *Agent) ToolNames() []string {
+	defs := a.registry.Definitions()
+	names := make([]string, len(defs))
+	for i, d := range defs {
+		names[i] = d.Function.Name
+	}
+	return names
 }

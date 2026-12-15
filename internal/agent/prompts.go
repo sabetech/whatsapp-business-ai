@@ -58,13 +58,16 @@ func orUnknown(s string) string {
 // buildSystemPrompt assembles the system prompt: the core rules, the
 // business's own instructions, the currency rule and the current date, so
 // amounts are labelled correctly and relative dates ("today") resolve.
-func buildSystemPrompt(now time.Time, currency, instructions string) string {
+func buildSystemPrompt(core string, now time.Time, currency, instructions string) string {
+	if strings.TrimSpace(core) == "" {
+		core = corePrompt
+	}
 	currencyRule := "Monetary amounts have no configured currency: report them as plain numbers and do not name or assume a currency."
 	if currency != "" {
 		currencyRule = fmt.Sprintf("All monetary amounts are in %s; label amounts with %s.", currency, currency)
 	}
 
-	parts := []string{corePrompt}
+	parts := []string{core}
 	if instructions = strings.TrimSpace(instructions); instructions != "" {
 		parts = append(parts, instructions)
 	}

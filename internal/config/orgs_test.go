@@ -86,3 +86,30 @@ func TestParseOrgsEmpty(t *testing.T) {
 		t.Error("empty org list accepted")
 	}
 }
+
+func TestParseMySQLOrg(t *testing.T) {
+	data := `{"orgs": [{"id": "school", "profile": "smartschool", "staff_roles": ["Admin", "Teacher"],
+	  "data_source": {"type": "mysql", "host": "db.example", "port": 3307, "database": "smartschool",
+	                  "user": "assistant_ro", "password_env": "SCH_PB_PASSWORD", "tls": "true"},
+	  "whatsapp": {"phone_number_id": "222", "access_token_env": "SCH_WA_TOKEN"}}]}`
+	orgs, err := ParseOrgs([]byte(data), testEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := orgs[0]
+	if o.DataSource != "mysql" || o.MySQLHost != "db.example" || o.MySQLPort != 3307 || o.MySQLDatabase != "smartschool" ||
+		o.MySQLUser != "assistant_ro" || o.MySQLPassword != "pw2" || o.MySQLTLS != "true" ||
+		len(o.StaffRoles) != 2 || o.Profile != "smartschool" {
+		t.Errorf("org = %+v", o)
+	}
+
+	for _, bad := range []string{
+		strings.Replace(data, `"host": "db.example", `, ``, 1),
+		strings.Replace(data, `"tls": "true"`, `"tls": "maybe"`, 1),
+		strings.Replace(data, `"SCH_PB_PASSWORD"`, `"NOPE"`, 1),
+	} {
+		if _, err := ParseOrgs([]byte(bad), testEnv); err == nil {
+			t.Errorf("accepted: %s", bad)
+		}
+	}
+}
