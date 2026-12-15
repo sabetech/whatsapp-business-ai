@@ -4,57 +4,42 @@ import (
 	"context"
 	"encoding/json"
 
-	"opk-whatsapp-ai/internal/llm"
-	"opk-whatsapp-ai/internal/pocketbase"
+	"opk-whatsapp-ai/internal/datasource"
 )
 
 // NewCountTool counts records in a collection, optionally filtered.
-func NewCountTool(client *pocketbase.Client, access *CollectionAccess) Tool {
-	return Tool{
-		Definition: llm.ToolDefinition{
-			Type: "function",
-			Function: llm.FunctionSchema{
-				Name:        "count_records",
-				Description: "Counts records in a collection, optionally matching a PocketBase filter expression.",
-				Parameters: json.RawMessage(`{
-					"type": "object",
-					"properties": {
-						"collection": {
-							"type": "string",
-							"description": "Collection name, as returned by list_collections."
-						},
-						"filter": {
-							"type": "string",
-							"description": "Optional PocketBase filter, e.g. status = 'pending' && created >= '2026-01-01 00:00:00'."
-						}
-					},
-					"required": ["collection"],
-					"additionalProperties": false
-				}`),
+func NewCountTool(src datasource.Source) Tool {
+	return newTool(
+		"count_records",
+		"Counts records in a collection, optionally matching conditions.",
+		`{
+			"type": "object",
+			"properties": {
+				"collection": {"type": "string", "description": "Collection name, as returned by list_collections."},
+				"where": `+whereSchema+`
 			},
-		},
-		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			"required": ["collection"],
+			"additionalProperties": false
+		}`,
+		func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var args struct {
-				Collection string `json:"collection"`
-				Filter     string `json:"filter"`
+				Collection string            `json:"collection"`
+				Where      datasource.Filter `json:"where"`
 			}
 			if err := decodeArgs(raw, &args); err != nil {
 				return nil, err
 			}
-			if err := access.Check(args.Collection); err != nil {
-				return nil, err
-			}
 
-			count, err := client.CountRecords(ctx, args.Collection, args.Filter)
+			count, err := src.Count(ctx, args.Collection, args.Where)
 			if err != nil {
 				return nil, err
 			}
 
 			return map[string]any{
 				"collection": args.Collection,
-				"filter":     args.Filter,
+				"where":      args.Where,
 				"count":      count,
 			}, nil
 		},
-	}
+	)
 }

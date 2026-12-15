@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"opk-whatsapp-ai/internal/datasource"
+	"opk-whatsapp-ai/internal/datasource/pbsource"
 	"opk-whatsapp-ai/internal/pocketbase"
 )
 
@@ -36,7 +38,8 @@ func testEnv(t *testing.T, records map[string][]map[string]any) (*Env, *[]string
 		t.Fatal(err)
 	}
 
-	env := NewEnv(pb, NewCollectionAccess(nil), time.UTC)
+	access := datasource.NewAccess(nil, nil)
+	env := NewEnv(pbsource.New(pb, access, time.UTC), access, time.UTC)
 	env.Now = func() time.Time { return time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC) }
 	return env, &filters
 }
@@ -188,12 +191,12 @@ func TestRedactAndPathValidation(t *testing.T) {
 	}
 
 	for _, bad := range []string{"email", "created_by.email", "a;drop", "x:hour", ""} {
-		if validatePath(bad) == nil {
+		if datasource.ValidatePath(bad, true) == nil {
 			t.Errorf("validatePath(%q) should fail", bad)
 		}
 	}
 	for _, good := range []string{"status", "product_id.sku_name", "date_time:month", "order_id.customer_id.type_id.name"} {
-		if err := validatePath(good); err != nil {
+		if err := datasource.ValidatePath(good, true); err != nil {
 			t.Errorf("validatePath(%q) = %v", good, err)
 		}
 	}

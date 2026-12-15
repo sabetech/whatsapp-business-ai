@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,9 @@ import (
 )
 
 const maxResponseBytes = 4 << 20
+
+// ErrNotFound is returned when PocketBase answers 404.
+var ErrNotFound = errors.New("PocketBase record not found")
 
 type Client struct {
 	baseURL    string
@@ -134,6 +138,9 @@ func (c *Client) getJSON(ctx context.Context, path string, query url.Values, out
 			continue
 		}
 
+		if status == http.StatusNotFound {
+			return fmt.Errorf("%w: %s", ErrNotFound, truncate(body, 200))
+		}
 		if status != http.StatusOK {
 			return fmt.Errorf("PocketBase returned status %d: %s", status, truncate(body, 500))
 		}
@@ -299,10 +306,17 @@ func (c *Client) GetRecord(ctx context.Context, collection, id, expand string) (
 type CollectionField struct {
 	Name string `json:"name"`
 	Type string `json:"type"`
+	// Hidden fields are never returned by the API (e.g. password).
+	Hidden bool `json:"hidden"`
+	// CollectionID is the target collection of a relation field.
+	CollectionID string `json:"collectionId,omitempty"`
+	// MaxSelect > 1 means a multi-value field (e.g. multi-relation).
+	MaxSelect int `json:"maxSelect,omitempty"`
 }
 
 // Collection describes a PocketBase collection.
 type Collection struct {
+	ID     string            `json:"id"`
 	Name   string            `json:"name"`
 	Type   string            `json:"type"`
 	System bool              `json:"system"`
@@ -316,7 +330,7 @@ func (c *Client) ListCollections(ctx context.Context) ([]Collection, error) {
 	}
 
 	query := url.Values{}
-	query.Set("perPage", "200")
+	query.Set("perPage", "500")
 	query.Set("skipTotal", "true")
 
 	if err := c.getJSON(ctx, "/api/collections", query, &result); err != nil {

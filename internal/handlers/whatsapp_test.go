@@ -77,7 +77,7 @@ func setup() (*gin.Engine, *WhatsAppHandler, *fakeMessenger, *fakeAgent) {
 	m := &fakeMessenger{}
 	a := &fakeAgent{}
 	u := fakeUsers{"233241234567": {ID: "u1", Name: "Ama", Role: "sales_manager"}}
-	h := NewWhatsAppHandler(m, u, a, "verify-me", testSecret)
+	h := NewWhatsAppHandler(m, u, a, "pn", "verify-me", testSecret)
 	r := gin.New()
 	h.RegisterRoutes(r)
 	return r, h, m, a
@@ -164,5 +164,19 @@ func TestWhatsAppUnregisteredSenderDenied(t *testing.T) {
 	}
 	if len(a.callers) != 0 {
 		t.Error("agent must not run for unregistered senders")
+	}
+}
+
+func TestWhatsAppIgnoresOtherBusinessNumbers(t *testing.T) {
+	r, h, m, a := setup()
+	body := strings.Replace(textWebhook("233241234567", "wamid.4", "hello"), `"phone_number_id":"pn"`, `"phone_number_id":"other"`, 1)
+
+	if code := post(r, body, sign(body)); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	h.Wait()
+
+	if len(m.sent) != 0 || len(a.callers) != 0 {
+		t.Errorf("message for another number was processed: sent=%v callers=%v", m.sent, a.callers)
 	}
 }

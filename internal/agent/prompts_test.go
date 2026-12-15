@@ -9,15 +9,18 @@ import (
 func TestBuildSystemPrompt(t *testing.T) {
 	now := time.Date(2026, 11, 20, 9, 30, 0, 0, time.UTC)
 
-	withCurrency := buildSystemPrompt(now, "GHS")
+	withCurrency := buildSystemPrompt(now, "GHS", "You serve a test business.")
 	if !strings.Contains(withCurrency, "All monetary amounts are in GHS") {
 		t.Error("currency rule missing")
+	}
+	if !strings.Contains(withCurrency, "You serve a test business.") {
+		t.Error("business instructions missing")
 	}
 	if !strings.Contains(withCurrency, "Friday, 20 November 2026 09:30") {
 		t.Error("current date missing")
 	}
 
-	without := buildSystemPrompt(now, "")
+	without := buildSystemPrompt(now, "", "")
 	if !strings.Contains(without, "do not name or assume a currency") {
 		t.Error("no-currency rule missing")
 	}

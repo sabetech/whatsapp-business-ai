@@ -4,109 +4,80 @@ import (
 	"context"
 	"encoding/json"
 
-	"opk-whatsapp-ai/internal/llm"
-	"opk-whatsapp-ai/internal/pocketbase"
+	"opk-whatsapp-ai/internal/datasource"
 )
 
-const (
-	defaultSearchLimit = 20
-	maxSearchLimit     = 50
-)
-
-// NewSearchTool lists records in a collection matching a filter.
-func NewSearchTool(client *pocketbase.Client, access *CollectionAccess) Tool {
-	return Tool{
-		Definition: llm.ToolDefinition{
-			Type: "function",
-			Function: llm.FunctionSchema{
-				Name:        "search_records",
-				Description: "Searches records in a collection using an optional PocketBase filter and sort. Returns at most 50 records per call; use page to see more.",
-				Parameters: json.RawMessage(`{
-					"type": "object",
-					"properties": {
-						"collection": {
-							"type": "string",
-							"description": "Collection name, as returned by list_collections."
+// NewSearchTool lists records in a collection matching conditions.
+func NewSearchTool(src datasource.Source) Tool {
+	return newTool(
+		"search_records",
+		"Searches records in a collection, with optional conditions, sort order and fields. "+
+			"Returns at most 50 records per call; use page to see more.",
+		`{
+			"type": "object",
+			"properties": {
+				"collection": {"type": "string", "description": "Collection name, as returned by list_collections."},
+				"where": `+whereSchema+`,
+				"sort": {
+					"type": "array",
+					"description": "Optional sort order, e.g. [{\"field\": \"created\", \"desc\": true}].",
+					"items": {
+						"type": "object",
+						"properties": {
+							"field": {"type": "string"},
+							"desc": {"type": "boolean", "description": "Sort descending (newest or largest first)."}
 						},
-						"filter": {
-							"type": "string",
-							"description": "Optional PocketBase filter, e.g. name ~ 'Kofi' && balance > 0."
-						},
-						"sort": {
-							"type": "string",
-							"description": "Optional sort, e.g. -created (newest first) or name."
-						},
-						"fields": {
-							"type": "string",
-							"description": "Optional comma-separated list of fields to return, to keep results small."
-						},
-						"expand": {
-							"type": "string",
-							"description": "Optional comma-separated relation fields to expand."
-						},
-						"limit": {
-							"type": "integer",
-							"minimum": 1,
-							"maximum": 50,
-							"description": "Records per page (default 20)."
-						},
-						"page": {
-							"type": "integer",
-							"minimum": 1,
-							"description": "Page number (default 1)."
-						}
-					},
-					"required": ["collection"],
-					"additionalProperties": false
-				}`),
+						"required": ["field"],
+						"additionalProperties": false
+					}
+				},
+				"fields": {
+					"type": "array",
+					"items": {"type": "string"},
+					"description": "Optional fields to return, to keep results small. Related fields can be read with dots, e.g. customer_id.name."
+				},
+				"limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Records per page (default 20)."},
+				"page": {"type": "integer", "minimum": 1, "description": "Page number (default 1)."}
 			},
-		},
-		Handler: func(ctx context.Context, raw json.RawMessage) (any, error) {
+			"required": ["collection"],
+			"additionalProperties": false
+		}`,
+		func(ctx context.Context, raw json.RawMessage) (any, error) {
 			var args struct {
-				Collection string `json:"collection"`
-				Filter     string `json:"filter"`
-				Sort       string `json:"sort"`
-				Fields     string `json:"fields"`
-				Expand     string `json:"expand"`
-				Limit      int    `json:"limit"`
-				Page       int    `json:"page"`
+				Collection string            `json:"collection"`
+				Where      datasource.Filter `json:"where"`
+				Sort       []datasource.Sort `json:"sort"`
+				Fields     []string          `json:"fields"`
+				Limit      int               `json:"limit"`
+				Page       int               `json:"page"`
 			}
 			if err := decodeArgs(raw, &args); err != nil {
 				return nil, err
 			}
-			if err := access.Check(args.Collection); err != nil {
-				return nil, err
-			}
 
-			if args.Limit <= 0 {
-				args.Limit = defaultSearchLimit
-			}
-			if args.Limit > maxSearchLimit {
-				args.Limit = maxSearchLimit
-			}
-			if args.Page <= 0 {
-				args.Page = 1
-			}
-
-			result, err := client.ListRecords(ctx, args.Collection, pocketbase.ListOptions{
-				Filter:  args.Filter,
-				Sort:    args.Sort,
-				Fields:  args.Fields,
-				Expand:  args.Expand,
-				Page:    args.Page,
-				PerPage: args.Limit,
+			res, err := src.Find(ctx, datasource.Query{
+				Collection: args.Collection,
+				Where:      args.Where,
+				Sort:       args.Sort,
+				Fields:     args.Fields,
+				Page:       args.Page,
+				PerPage:    args.Limit,
 			})
 			if err != nil {
 				return nil, err
 			}
 
+			totalPages := 0
+			if res.PerPage > 0 {
+				totalPages = (res.Total + res.PerPage - 1) / res.PerPage
+			}
 			return map[string]any{
 				"collection":  args.Collection,
-				"page":        result.Page,
-				"total_items": result.TotalItems,
-				"total_pages": result.TotalPages,
-				"items":       redact(result.Items),
+				"page":        res.Page,
+				"total_items": res.Total,
+				"total_pages": totalPages,
+				"items":       res.Items,
 			}, nil
 		},
-	}
+	)
 }

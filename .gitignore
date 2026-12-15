@@ -26,3 +26,6 @@
 # OS
 .DS_Store
 Thumbs.db
+
+# Client database dumps (schemas and data stay local)
+data/

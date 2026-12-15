@@ -8,30 +8,53 @@ import (
 	"strings"
 	"time"
 
+	"opk-whatsapp-ai/internal/datasource"
+	"opk-whatsapp-ai/internal/datasource/pbsource"
 	"opk-whatsapp-ai/internal/pocketbase"
 )
 
 // Env holds the shared dependencies used by data tools.
 type Env struct {
-	PB     *pocketbase.Client
-	Access *CollectionAccess
+	// Source is the business's data, whatever the backend.
+	Source datasource.Source
+	Access *datasource.Access
 	Loc    *time.Location
 	Now    func() time.Time
+
+	// PB and pbs are set only when Source is PocketBase. The OPK report
+	// tools read PocketBase directly with their own filters.
+	PB  *pocketbase.Client
+	pbs *pbsource.Source
 }
 
-func NewEnv(pb *pocketbase.Client, access *CollectionAccess, loc *time.Location) *Env {
-	return &Env{PB: pb, Access: access, Loc: loc, Now: time.Now}
+func NewEnv(src datasource.Source, access *datasource.Access, loc *time.Location) *Env {
+	env := &Env{Source: src, Access: access, Loc: loc, Now: time.Now}
+	if pbs, ok := src.(*pbsource.Source); ok {
+		env.pbs = pbs
+		env.PB = pbs.Client()
+	}
+	return env
 }
 
-// All returns every tool the agent can use.
-func All(env *Env) []Tool {
+// Generic returns the tools that work on any data source.
+func Generic(env *Env) []Tool {
 	return []Tool{
-		NewPocketBaseHealthTool(env.PB),
-		NewListCollectionsTool(env.PB, env.Access),
-		NewCountTool(env.PB, env.Access),
-		NewSearchTool(env.PB, env.Access),
-		NewRetrieveTool(env.PB, env.Access),
-		NewAggregateTool(env),
+		NewHealthTool(env.Source),
+		NewListCollectionsTool(env.Source),
+		NewCountTool(env.Source),
+		NewSearchTool(env.Source),
+		NewRetrieveTool(env.Source),
+		NewAggregateTool(env.Source),
+	}
+}
+
+// OPKReports returns the OPK beverage-distribution report tools. They need a
+// PocketBase source with OPK's schema.
+func OPKReports(env *Env) ([]Tool, error) {
+	if env.pbs == nil {
+		return nil, fmt.Errorf("the OPK reports need a PocketBase data source")
+	}
+	return []Tool{
 		NewSalesSummaryTool(env),
 		NewCustomerOverviewTool(env),
 		NewStockStatusTool(env),
@@ -41,7 +64,7 @@ func All(env *Env) []Tool {
 		NewVSEPerformanceTool(env),
 		NewPendingApprovalsTool(env),
 		NewStockTakeVariancesTool(env),
-	}
+	}, nil
 }
 
 // requireCollections ensures every collection a report reads is permitted.
@@ -107,18 +130,9 @@ func (p period) describe() map[string]string {
 	}
 }
 
-func pbTime(t time.Time) string {
-	return t.UTC().Format("2006-01-02 15:04:05")
-}
+func pbTime(t time.Time) string { return pbsource.FormatTime(t) }
 
-func parsePBTime(s string) (time.Time, bool) {
-	for _, layout := range []string{"2006-01-02 15:04:05.000Z", "2006-01-02 15:04:05Z", time.RFC3339, dateLayout} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t, true
-		}
-	}
-	return time.Time{}, false
-}
+func parsePBTime(s string) (time.Time, bool) { return pbsource.ParseTime(s) }
 
 // localDate formats a PocketBase datetime as YYYY-MM-DD in the business timezone.
 func (e *Env) localDate(v any) string {
@@ -136,22 +150,10 @@ var recordIDPattern = regexp.MustCompile(`^[a-z0-9]{15}$`)
 func isRecordID(s string) bool { return recordIDPattern.MatchString(s) }
 
 // quote returns s as a safely escaped PocketBase filter string literal.
-func quote(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `'`, `\'`)
-	return "'" + s + "'"
-}
+func quote(s string) string { return pbsource.Quote(s) }
 
 // and joins non-empty filter clauses with &&.
-func and(clauses ...string) string {
-	var parts []string
-	for _, c := range clauses {
-		if c = strings.TrimSpace(c); c != "" {
-			parts = append(parts, "("+c+")")
-		}
-	}
-	return strings.Join(parts, " && ")
-}
+func and(clauses ...string) string { return pbsource.And(clauses...) }
 
 // matchClause matches a related record (rel, e.g. "product_id") by exact ID
 // or by partial match on any of fields. rel == "" matches the record itself.
@@ -190,40 +192,9 @@ func customerClause(rel, query string) string {
 
 // ---- Record access -------------------------------------------------------
 
-// getPath reads a (possibly relation-traversing) dotted path from a record
-// fetched with the matching expand, e.g. "order_id.customer_id.name".
-func getPath(rec map[string]any, path string) any {
-	segs := strings.Split(path, ".")
-	cur := rec
-
-	for i, seg := range segs {
-		if i == len(segs)-1 {
-			return cur[seg]
-		}
-
-		expand, _ := cur["expand"].(map[string]any)
-		if expand == nil {
-			return nil
-		}
-
-		switch v := expand[seg].(type) {
-		case map[string]any:
-			cur = v
-		case []any:
-			if len(v) == 0 {
-				return nil
-			}
-			m, ok := v[0].(map[string]any)
-			if !ok {
-				return nil
-			}
-			cur = m
-		default:
-			return nil
-		}
-	}
-	return nil
-}
+// getPath reads a dotted path from a PocketBase record fetched with the
+// matching expand, e.g. "order_id.customer_id.name".
+func getPath(rec map[string]any, path string) any { return pbsource.GetPath(rec, path) }
 
 func numAt(rec map[string]any, path string) (float64, bool) {
 	switch v := getPath(rec, path).(type) {
@@ -258,33 +229,7 @@ func round2(f float64) float64 {
 	return math.Round(f*100) / 100
 }
 
-// sensitiveFields are never returned to the model.
-var sensitiveFields = map[string]bool{
-	"email":        true,
-	"password":     true,
-	"passwordHash": true,
-	"tokenKey":     true,
-}
+// redact removes sensitive fields (including inside expand).
+func redact(v any) any { return datasource.Redact(v) }
 
-// redact recursively removes sensitive fields (including inside expand).
-func redact(v any) any {
-	switch t := v.(type) {
-	case map[string]any:
-		for k, val := range t {
-			if sensitiveFields[k] {
-				delete(t, k)
-				continue
-			}
-			redact(val)
-		}
-	case []any:
-		for _, item := range t {
-			redact(item)
-		}
-	case []map[string]any:
-		for _, item := range t {
-			redact(item)
-		}
-	}
-	return v
-}
+func toFloat(v any) (float64, bool) { return datasource.ToFloat(v) }

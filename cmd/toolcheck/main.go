@@ -1,5 +1,5 @@
-// Command toolcheck runs agent tools directly against PocketBase, without the
-// LLM, for development and debugging.
+// Command toolcheck runs agent tools directly against the configured data
+// source, without the LLM, for development and debugging.
 //
 //	go run ./cmd/toolcheck                      # list tools
 //	go run ./cmd/toolcheck sales_summary '{"group_by":"product"}'
@@ -13,8 +13,8 @@ import (
 	"os"
 	"time"
 
+	"opk-whatsapp-ai/internal/app"
 	"opk-whatsapp-ai/internal/config"
-	"opk-whatsapp-ai/internal/pocketbase"
 	"opk-whatsapp-ai/internal/tools"
 )
 
@@ -24,10 +24,16 @@ func main() {
 		log.Fatal(err)
 	}
 
-	pb := pocketbase.NewClient(cfg.PocketBaseURL)
-	env := tools.NewEnv(pb, tools.NewCollectionAccess(cfg.AllowedCollections), cfg.Location)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	setup, err := app.Build(ctx, cfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	registry := tools.NewRegistry()
-	for _, t := range tools.All(env) {
+	for _, t := range setup.Tools {
 		if err := registry.Register(t); err != nil {
 			log.Fatal(err)
 		}
@@ -38,13 +44,6 @@ func main() {
 			fmt.Printf("%-28s %s\n", d.Function.Name, d.Function.Description)
 		}
 		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	if err := pb.Authenticate(ctx, cfg.PocketBaseEmail, cfg.PocketBasePassword); err != nil {
-		log.Fatal(err)
 	}
 
 	args := "{}"

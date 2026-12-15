@@ -52,13 +52,14 @@ type Message struct {
 	} `json:"text,omitempty"`
 }
 
-// IncomingMessages returns every user message in the payload, skipping
-// delivery/read status updates.
-func (p *WebhookPayload) IncomingMessages() []Message {
+// IncomingMessages returns every user message in the payload sent to the
+// business number phoneNumberID, skipping delivery/read status updates and
+// messages for other numbers on the same WhatsApp Business Account.
+func (p *WebhookPayload) IncomingMessages(phoneNumberID string) []Message {
 	var msgs []Message
 	for _, e := range p.Entry {
 		for _, c := range e.Changes {
-			if c.Field != "messages" {
+			if c.Field != "messages" || c.Value.Metadata.PhoneNumberID != phoneNumberID {
 				continue
 			}
 			msgs = append(msgs, c.Value.Messages...)

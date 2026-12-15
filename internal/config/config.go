@@ -15,12 +15,18 @@ type Config struct {
 	// ChatAPIKey must be sent as "Authorization: Bearer <key>" to /api/chat.
 	ChatAPIKey string
 
+	// DataSource is the backend holding the business's data (DATA_SOURCE):
+	// "pocketbase" (default).
+	DataSource string
+
 	PocketBaseURL      string
 	PocketBaseEmail    string
 	PocketBasePassword string
-	// AllowedCollections restricts which collections the agent may read.
-	// Empty means every non-system collection (names not starting with "_").
+	// AllowedCollections restricts which collections (tables) the agent may
+	// read (ALLOWED_COLLECTIONS). Empty means every non-system collection.
 	AllowedCollections []string
+	// DeniedCollections are never readable (DENIED_COLLECTIONS).
+	DeniedCollections []string
 
 	OpenRouterAPIKey  string
 	OpenRouterBaseURL string
@@ -58,10 +64,13 @@ func Load() (*Config, error) {
 	cfg := &Config{
 		Port:               getEnv("PORT", "8085"),
 		ChatAPIKey:         getEnv("CHAT_API_KEY", ""),
+		DataSource:         strings.ToLower(getEnv("DATA_SOURCE", "pocketbase")),
 		PocketBaseURL:      getEnv("POCKETBASE_URL", ""),
 		PocketBaseEmail:    getEnv("POCKETBASE_EMAIL", ""),
 		PocketBasePassword: getEnv("POCKETBASE_PASSWORD", ""),
-		AllowedCollections: splitList(getEnv("POCKETBASE_ALLOWED_COLLECTIONS", "")),
+		// POCKETBASE_ALLOWED_COLLECTIONS is the older name, still honoured.
+		AllowedCollections: splitList(getEnv("ALLOWED_COLLECTIONS", getEnv("POCKETBASE_ALLOWED_COLLECTIONS", ""))),
+		DeniedCollections:  splitList(getEnv("DENIED_COLLECTIONS", "")),
 		OpenRouterAPIKey:   getEnv("OPENROUTER_API_KEY", ""),
 		OpenRouterBaseURL:  getEnv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
 		OpenRouterModel:    getEnv("OPENROUTER_MODEL", ""),
@@ -90,12 +99,18 @@ func Load() (*Config, error) {
 	}
 
 	required := map[string]string{
-		"CHAT_API_KEY":        cfg.ChatAPIKey,
-		"POCKETBASE_URL":      cfg.PocketBaseURL,
-		"POCKETBASE_EMAIL":    cfg.PocketBaseEmail,
-		"POCKETBASE_PASSWORD": cfg.PocketBasePassword,
-		"OPENROUTER_API_KEY":  cfg.OpenRouterAPIKey,
-		"OPENROUTER_MODEL":    cfg.OpenRouterModel,
+		"CHAT_API_KEY":       cfg.ChatAPIKey,
+		"OPENROUTER_API_KEY": cfg.OpenRouterAPIKey,
+		"OPENROUTER_MODEL":   cfg.OpenRouterModel,
+	}
+
+	switch cfg.DataSource {
+	case "pocketbase":
+		required["POCKETBASE_URL"] = cfg.PocketBaseURL
+		required["POCKETBASE_EMAIL"] = cfg.PocketBaseEmail
+		required["POCKETBASE_PASSWORD"] = cfg.PocketBasePassword
+	default:
+		return nil, fmt.Errorf("unsupported DATA_SOURCE %q: use pocketbase", cfg.DataSource)
 	}
 
 	if cfg.WhatsAppEnabled {

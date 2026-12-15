@@ -4,28 +4,19 @@ import (
 	"context"
 	"encoding/json"
 
-	"opk-whatsapp-ai/internal/llm"
-	"opk-whatsapp-ai/internal/pocketbase"
+	"opk-whatsapp-ai/internal/datasource"
 )
 
 // NewListCollectionsTool lets the model discover which collections exist and
-// what fields they have, so it can build valid search/count queries.
-func NewListCollectionsTool(client *pocketbase.Client, access *CollectionAccess) Tool {
-	return Tool{
-		Definition: llm.ToolDefinition{
-			Type: "function",
-			Function: llm.FunctionSchema{
-				Name:        "list_collections",
-				Description: "Lists the data collections available in the application, with each collection's field names and types. Call this first when unsure which collection or field holds the information you need.",
-				Parameters: json.RawMessage(`{
-					"type": "object",
-					"properties": {},
-					"additionalProperties": false
-				}`),
-			},
-		},
-		Handler: func(ctx context.Context, _ json.RawMessage) (any, error) {
-			collections, err := client.ListCollections(ctx)
+// what fields they have, so it can build valid queries.
+func NewListCollectionsTool(src datasource.Source) Tool {
+	return newTool(
+		"list_collections",
+		"Lists the data collections (tables) available, with each collection's field names and types. "+
+			"Relation fields name the collection they point to. Call this first when unsure which collection or field holds the information you need.",
+		`{"type": "object", "properties": {}, "additionalProperties": false}`,
+		func(ctx context.Context, _ json.RawMessage) (any, error) {
+			collections, err := src.Collections(ctx)
 			if err != nil {
 				return nil, err
 			}
@@ -37,22 +28,17 @@ func NewListCollectionsTool(client *pocketbase.Client, access *CollectionAccess)
 
 			result := make([]collectionInfo, 0, len(collections))
 			for _, col := range collections {
-				if col.System || !access.Allowed(col.Name) {
-					continue
-				}
-
 				fields := make(map[string]string, len(col.Fields))
 				for _, f := range col.Fields {
-					if f.Type == "password" || sensitiveFields[f.Name] {
-						continue
+					if f.Relation != "" {
+						fields[f.Name] = "relation to " + f.Relation
+					} else {
+						fields[f.Name] = f.Type
 					}
-					fields[f.Name] = f.Type
 				}
-
 				result = append(result, collectionInfo{Name: col.Name, Fields: fields})
 			}
-
-			return map[string]any{"collections": result}, nil
+			return result, nil
 		},
-	}
+	)
 }

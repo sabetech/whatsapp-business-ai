@@ -8,10 +8,10 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/agent"
+	"opk-whatsapp-ai/internal/app"
 	"opk-whatsapp-ai/internal/config"
 	"opk-whatsapp-ai/internal/handlers"
 	"opk-whatsapp-ai/internal/llm"
-	"opk-whatsapp-ai/internal/pocketbase"
 	"opk-whatsapp-ai/internal/tools"
 	"opk-whatsapp-ai/internal/users"
 	"opk-whatsapp-ai/internal/whatsapp"
@@ -23,46 +23,41 @@ func main() {
 		log.Fatalf("Load configuration: %v", err)
 	}
 
-	// Initialize PocketBase.
-	pbClient := pocketbase.NewClient(cfg.PocketBaseURL)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if err := pbClient.Authenticate(ctx, cfg.PocketBaseEmail, cfg.PocketBasePassword); err != nil {
-		log.Fatalf("Failed to authenticate with PocketBase: %v", err)
+	setup, err := app.Build(ctx, cfg)
+	if err != nil {
+		log.Fatalf("Connect data source: %v", err)
 	}
+	log.Printf("Connected to %s data source", setup.Source.Kind())
 
-	log.Println("Successfully authenticated with PocketBase!")
-
-	// Initialize LLM.
 	llmClient := llm.NewClient(cfg.OpenRouterAPIKey, cfg.OpenRouterBaseURL, cfg.OpenRouterModel)
 
-	// Register available tools.
-	access := tools.NewCollectionAccess(cfg.AllowedCollections)
-	env := tools.NewEnv(pbClient, access, cfg.Location)
 	registry := tools.NewRegistry()
-
-	for _, tool := range tools.All(env) {
+	for _, tool := range setup.Tools {
 		if err := registry.Register(tool); err != nil {
 			log.Fatalf("Register tool: %v", err)
 		}
 	}
 
-	// Initialize agent.
-	aiAgent := agent.New(llmClient, registry, cfg.Location, cfg.Currency)
+	aiAgent := agent.New(llmClient, registry, cfg.Location, cfg.Currency, setup.Instructions)
 
 	// Initialize Gin.
 	router := gin.Default()
 
-	handlers.NewHealthHandler(pbClient).RegisterRoutes(router)
+	handlers.NewHealthHandler(setup.Source).RegisterRoutes(router)
 	handlers.NewChatHandler(aiAgent).RegisterRoutes(router, handlers.RequireAPIKey(cfg.ChatAPIKey))
 
 	if cfg.WhatsAppEnabled {
+		if setup.PocketBase == nil {
+			log.Fatalf("WhatsApp sender lookup is not yet available for the %s data source", setup.Source.Kind())
+		}
 		handlers.NewWhatsAppHandler(
 			whatsapp.NewClient(cfg.WhatsAppAccessToken, cfg.WhatsAppPhoneNumberID, cfg.WhatsAppAPIVersion),
-			users.NewDirectory(pbClient, cfg.DefaultCountryCode),
+			users.NewDirectory(setup.PocketBase, cfg.DefaultCountryCode),
 			aiAgent,
+			cfg.WhatsAppPhoneNumberID,
 			cfg.WhatsAppVerifyToken,
 			cfg.WhatsAppAppSecret,
 		).RegisterRoutes(router)

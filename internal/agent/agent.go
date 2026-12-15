@@ -14,21 +14,26 @@ const maxToolRounds = 8
 const maxToolCallsPerRound = 5
 
 type Agent struct {
-	llmClient *llm.Client
-	registry  *tools.Registry
-	loc       *time.Location
-	currency  string
+	llmClient    *llm.Client
+	registry     *tools.Registry
+	loc          *time.Location
+	currency     string
+	instructions string
 }
 
-func New(llmClient *llm.Client, registry *tools.Registry, loc *time.Location, currency string) *Agent {
+// New creates an agent. instructions is the business-specific part of the
+// system prompt: what the business does, its rules and its data
+// conventions.
+func New(llmClient *llm.Client, registry *tools.Registry, loc *time.Location, currency, instructions string) *Agent {
 	if loc == nil {
 		loc = time.UTC
 	}
 	return &Agent{
-		llmClient: llmClient,
-		registry:  registry,
-		loc:       loc,
-		currency:  currency,
+		llmClient:    llmClient,
+		registry:     registry,
+		loc:          loc,
+		currency:     currency,
+		instructions: instructions,
 	}
 }
 
@@ -49,7 +54,7 @@ func (a *Agent) RunForCaller(ctx context.Context, userMessage string, caller Cal
 	messages := []llm.Message{
 		{
 			Role:    "system",
-			Content: buildSystemPrompt(time.Now().In(a.loc), a.currency) + callerPrompt(caller),
+			Content: buildSystemPrompt(time.Now().In(a.loc), a.currency, a.instructions) + callerPrompt(caller),
 		},
 		{
 			Role:    "user",

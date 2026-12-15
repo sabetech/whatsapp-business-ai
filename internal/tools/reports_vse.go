@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+
+	"opk-whatsapp-ai/internal/datasource"
 )
 
 // NewVSEPerformanceTool summarises activity per VSE (van sales executive).
@@ -140,7 +142,7 @@ func NewVSEPerformanceTool(env *Env) Tool {
 			}
 
 			for _, s := range steps {
-				s.q.Limit = maxGroupLimit
+				s.q.Limit = datasource.MaxGroupLimit
 				res, err := env.aggregate(ctx, s.q)
 				if err != nil {
 					return nil, err

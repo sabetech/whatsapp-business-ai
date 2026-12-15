@@ -59,21 +59,25 @@ type WhatsAppHandler struct {
 	agent       Responder
 	verifyToken string
 	appSecret   []byte
+	// phoneNumberID is this deployment's WhatsApp business number; messages
+	// addressed to any other number are ignored.
+	phoneNumberID string
 
 	seen *seenSet
 	sem  chan struct{}
 	wg   sync.WaitGroup
 }
 
-func NewWhatsAppHandler(messenger Messenger, users UserFinder, agent Responder, verifyToken, appSecret string) *WhatsAppHandler {
+func NewWhatsAppHandler(messenger Messenger, users UserFinder, agent Responder, phoneNumberID, verifyToken, appSecret string) *WhatsAppHandler {
 	return &WhatsAppHandler{
-		messenger:   messenger,
-		users:       users,
-		agent:       agent,
-		verifyToken: verifyToken,
-		appSecret:   []byte(appSecret),
-		seen:        newSeenSet(time.Hour),
-		sem:         make(chan struct{}, maxConcurrentReplies),
+		messenger:     messenger,
+		users:         users,
+		agent:         agent,
+		phoneNumberID: phoneNumberID,
+		verifyToken:   verifyToken,
+		appSecret:     []byte(appSecret),
+		seen:          newSeenSet(time.Hour),
+		sem:           make(chan struct{}, maxConcurrentReplies),
 	}
 }
 
@@ -116,7 +120,7 @@ func (h *WhatsAppHandler) Receive(c *gin.Context) {
 		return
 	}
 
-	for _, msg := range payload.IncomingMessages() {
+	for _, msg := range payload.IncomingMessages(h.phoneNumberID) {
 		// Meta retries deliveries; process each message ID once.
 		if msg.ID == "" || !h.seen.add(msg.ID) {
 			continue
