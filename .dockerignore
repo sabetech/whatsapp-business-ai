@@ -1,0 +1,8 @@
+# Only source goes into the image. Never secrets or client data.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+**/*_test.go
+internal/testmysql/

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"os/signal"
 	"syscall"
@@ -132,7 +133,7 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:              "127.0.0.1:" + cfg.Port,
+		Addr:              net.JoinHostPort(cfg.ListenHost, cfg.Port),
 		Handler:           router,
 		ReadHeaderTimeout: 10 * time.Second,
 	}

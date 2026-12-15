@@ -1,0 +1,19 @@
+# Copy to terraform.tfvars (not committed) and fill in.
+region           = "eu-west-1"
+domain_name      = "assistant.example.com"
+openrouter_model = "provider/model-name" # same value as OPENROUTER_MODEL in .env
+orgs_file        = "../../orgs.json"
+alarm_email      = ""
+
+# Shared secrets plus every *_env name in orgs.json.
+secret_keys = [
+  "OPENROUTER_API_KEY",
+  "WHATSAPP_APP_SECRET",
+  "WHATSAPP_VERIFY_TOKEN",
+  "OPK_CHAT_API_KEY",
+  "OPK_POCKETBASE_PASSWORD",
+  "OPK_WHATSAPP_ACCESS_TOKEN",
+  "SCHOOL_CHAT_API_KEY",
+  "SCHOOL_MYSQL_PASSWORD",
+  "SCHOOL_WHATSAPP_ACCESS_TOKEN",
+]

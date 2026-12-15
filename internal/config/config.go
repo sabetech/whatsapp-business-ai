@@ -21,7 +21,10 @@ import (
 
 // Config is the whole service's configuration.
 type Config struct {
-	Port string
+	// ListenHost is the address the HTTP server binds to: 127.0.0.1 behind a
+	// local reverse proxy, 0.0.0.0 in a container.
+	ListenHost string
+	Port       string
 
 	OpenRouterAPIKey  string
 	OpenRouterBaseURL string
@@ -122,6 +125,7 @@ func Load() (*Config, error) {
 	_ = godotenv.Load()
 
 	cfg := &Config{
+		ListenHost:          getEnv("LISTEN_HOST", "127.0.0.1"),
 		Port:                getEnv("PORT", "8085"),
 		OpenRouterAPIKey:    getEnv("OPENROUTER_API_KEY", ""),
 		OpenRouterBaseURL:   getEnv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
@@ -171,9 +175,20 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
-	if path := getEnv("ORGS_FILE", ""); path != "" {
+	// ORGS_JSON holds the same list as ORGS_FILE, inline, for platforms
+	// that pass configuration as environment variables (ECS).
+	path, inline := getEnv("ORGS_FILE", ""), getEnv("ORGS_JSON", "")
+	switch {
+	case path != "" && inline != "":
+		return nil, fmt.Errorf("set ORGS_FILE or ORGS_JSON, not both")
+	case path != "":
 		cfg.Orgs, err = LoadOrgsFile(path, os.LookupEnv)
-	} else {
+	case inline != "":
+		cfg.Orgs, err = ParseOrgs([]byte(inline), os.LookupEnv)
+		if err != nil {
+			err = fmt.Errorf("ORGS_JSON: %w", err)
+		}
+	default:
 		cfg.Orgs, err = legacyOrg()
 	}
 	if err != nil {

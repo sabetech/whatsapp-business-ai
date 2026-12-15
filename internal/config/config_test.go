@@ -7,6 +7,7 @@ import "testing"
 func TestLoadLegacyEnv(t *testing.T) {
 	for k, v := range map[string]string{
 		"ORGS_FILE":                "",
+		"ORGS_JSON":                "",
 		"OPENROUTER_API_KEY":       "or",
 		"OPENROUTER_MODEL":         "m",
 		"CHAT_API_KEY":             "chat",
@@ -41,7 +42,7 @@ func TestLoadLegacyEnv(t *testing.T) {
 
 func TestLoadLegacyWhatsAppNeedsAppSecret(t *testing.T) {
 	for k, v := range map[string]string{
-		"ORGS_FILE": "", "OPENROUTER_API_KEY": "or", "OPENROUTER_MODEL": "m",
+		"ORGS_FILE": "", "ORGS_JSON": "", "OPENROUTER_API_KEY": "or", "OPENROUTER_MODEL": "m",
 		"CHAT_API_KEY": "chat", "POCKETBASE_URL": "http://pb", "POCKETBASE_EMAIL": "a@b.c",
 		"POCKETBASE_PASSWORD": "pw", "WHATSAPP_PHONE_NUMBER_ID": "111",
 		"WHATSAPP_ACCESS_TOKEN": "tok", "WHATSAPP_APP_SECRET": "", "WHATSAPP_VERIFY_TOKEN": "ver",
@@ -55,7 +56,7 @@ func TestLoadLegacyWhatsAppNeedsAppSecret(t *testing.T) {
 
 func TestLoadQueueSettings(t *testing.T) {
 	base := map[string]string{
-		"ORGS_FILE": "", "OPENROUTER_API_KEY": "or", "OPENROUTER_MODEL": "m",
+		"ORGS_FILE": "", "ORGS_JSON": "", "OPENROUTER_API_KEY": "or", "OPENROUTER_MODEL": "m",
 		"CHAT_API_KEY": "chat", "POCKETBASE_URL": "http://pb", "POCKETBASE_EMAIL": "a@b.c",
 		"POCKETBASE_PASSWORD": "pw", "WHATSAPP_PHONE_NUMBER_ID": "", "WHATSAPP_ACCESS_TOKEN": "",
 	}
@@ -88,5 +89,32 @@ func TestLoadQueueSettings(t *testing.T) {
 				t.Errorf("defaults = %s %s %d", cfg.Queue, cfg.Dedupe, cfg.Workers)
 			}
 		})
+	}
+}
+
+func TestLoadOrgsJSON(t *testing.T) {
+	orgs := `{"orgs":[{"id":"opk","name":"OPK","profile":"opk","chat_api_key_env":"OPK_KEY",
+		"data_source":{"type":"pocketbase","url":"http://pb","email":"a@b.c","password_env":"OPK_PW"}}]}`
+	for k, v := range map[string]string{
+		"ORGS_FILE": "", "ORGS_JSON": orgs, "OPENROUTER_API_KEY": "or", "OPENROUTER_MODEL": "m",
+		"OPK_KEY": "key", "OPK_PW": "pw", "QUEUE": "", "DEDUPE": "", "WORKERS": "",
+		"LISTEN_HOST": "0.0.0.0",
+	} {
+		t.Setenv(k, v)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Orgs) != 1 || cfg.Orgs[0].ID != "opk" || cfg.Orgs[0].ChatAPIKey != "key" {
+		t.Errorf("orgs = %+v", cfg.Orgs)
+	}
+	if cfg.ListenHost != "0.0.0.0" {
+		t.Errorf("ListenHost = %q", cfg.ListenHost)
+	}
+
+	t.Setenv("ORGS_FILE", "orgs.json")
+	if _, err := Load(); err == nil {
+		t.Error("ORGS_FILE and ORGS_JSON together were accepted")
 	}
 }

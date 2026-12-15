@@ -32,3 +32,11 @@ data/
 
 # Organization list for this machine (copy orgs.example.json)
 orgs.json
+
+# Terraform (state can hold resource details; tfvars holds your settings)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
