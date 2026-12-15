@@ -67,8 +67,12 @@ func sign(body string) string {
 }
 
 func textWebhook(from, id, text string) string {
+	return textWebhookTo("pn", from, id, text)
+}
+
+func textWebhookTo(phoneNumberID, from, id, text string) string {
 	return `{"object":"whatsapp_business_account","entry":[{"id":"1","changes":[{"field":"messages","value":{
-		"messaging_product":"whatsapp","metadata":{"phone_number_id":"pn"},
+		"messaging_product":"whatsapp","metadata":{"phone_number_id":"` + phoneNumberID + `"},
 		"messages":[{"from":"` + from + `","id":"` + id + `","timestamp":"1","type":"text","text":{"body":"` + text + `"}}]}}]}]}`
 }
 
@@ -77,7 +81,9 @@ func setup() (*gin.Engine, *WhatsAppHandler, *fakeMessenger, *fakeAgent) {
 	m := &fakeMessenger{}
 	a := &fakeAgent{}
 	u := fakeUsers{"233241234567": {ID: "u1", Name: "Ama", Role: "sales_manager"}}
-	h := NewWhatsAppHandler(m, u, a, "pn", "verify-me", testSecret)
+	h := NewWhatsAppHandler(map[string]WhatsAppOrg{
+		"pn": {ID: "opk", Messenger: m, Users: u, Agent: a},
+	}, "verify-me", testSecret)
 	r := gin.New()
 	h.RegisterRoutes(r)
 	return r, h, m, a
@@ -178,5 +184,47 @@ func TestWhatsAppIgnoresOtherBusinessNumbers(t *testing.T) {
 
 	if len(m.sent) != 0 || len(a.callers) != 0 {
 		t.Errorf("message for another number was processed: sent=%v callers=%v", m.sent, a.callers)
+	}
+}
+
+// Two organizations on one service: each business number reaches only its
+// own organization's users, agent and sender.
+func TestWhatsAppRoutesByBusinessNumber(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	opkM, opkA := &fakeMessenger{}, &fakeAgent{}
+	schM, schA := &fakeMessenger{}, &fakeAgent{}
+	h := NewWhatsAppHandler(map[string]WhatsAppOrg{
+		"pn-opk": {ID: "opk", Messenger: opkM, Agent: opkA,
+			Users: fakeUsers{"233241234567": {ID: "u1", Name: "Ama", Role: "sales_manager"}}},
+		"pn-school": {ID: "school", Messenger: schM, Agent: schA,
+			Users: fakeUsers{"233209999999": {ID: "p1", Name: "Kofi", Role: "parent"}}},
+	}, "verify-me", testSecret)
+	r := gin.New()
+	h.RegisterRoutes(r)
+
+	send := func(pn, from, id string) {
+		body := textWebhookTo(pn, from, id, "hello")
+		if code := post(r, body, sign(body)); code != http.StatusOK {
+			t.Fatalf("status %d", code)
+		}
+	}
+	send("pn-school", "233209999999", "wamid.s1") // parent -> school
+	send("pn-opk", "233241234567", "wamid.o1")    // OPK user -> OPK
+	send("pn-school", "233241234567", "wamid.x1") // OPK user -> school number
+	h.Wait()
+
+	if len(schA.callers) != 1 || schA.callers[0].Name != "Kofi" {
+		t.Errorf("school agent callers = %+v", schA.callers)
+	}
+	if len(opkA.callers) != 1 || opkA.callers[0].Name != "Ama" {
+		t.Errorf("OPK agent callers = %+v", opkA.callers)
+	}
+	// The OPK user is not registered with the school, so the school number
+	// must refuse them rather than fall back to OPK.
+	if got := schM.sent["233241234567"]; len(got) != 1 || got[0] != msgNotRegistered {
+		t.Errorf("school reply to OPK user = %v", got)
+	}
+	if got := opkM.sent["233209999999"]; len(got) != 0 {
+		t.Errorf("OPK number sent to the parent: %v", got)
 	}
 }

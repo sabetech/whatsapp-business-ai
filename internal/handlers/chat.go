@@ -8,18 +8,16 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-
-	"opk-whatsapp-ai/internal/agent"
 )
 
+// ChatHandler serves the HTTP chat API. Each request is answered by the
+// organization RequireOrgKey resolved from its API key.
 type ChatHandler struct {
-	agent *agent.Agent
+	lookup ChatOrgLookup
 }
 
-func NewChatHandler(aiAgent *agent.Agent) *ChatHandler {
-	return &ChatHandler{
-		agent: aiAgent,
-	}
+func NewChatHandler(lookup ChatOrgLookup) *ChatHandler {
+	return &ChatHandler{lookup: lookup}
 }
 
 type ChatRequest struct {
@@ -30,13 +28,18 @@ type ChatResponse struct {
 	Reply string `json:"reply"`
 }
 
-// RegisterRoutes mounts the chat endpoint behind the given middleware
-// (e.g. RequireAPIKey).
-func (h *ChatHandler) RegisterRoutes(router *gin.Engine, middleware ...gin.HandlerFunc) {
-	router.POST("/api/chat", append(middleware, h.Chat)...)
+// RegisterRoutes mounts the chat endpoint behind organization key checks.
+func (h *ChatHandler) RegisterRoutes(router *gin.Engine) {
+	router.POST("/api/chat", RequireOrgKey(h.lookup), h.Chat)
 }
 
 func (h *ChatHandler) Chat(c *gin.Context) {
+	org, ok := chatOrgFrom(c)
+	if !ok {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Invalid or missing API key"})
+		return
+	}
+
 	var req ChatRequest
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -58,9 +61,9 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Second)
 	defer cancel()
 
-	reply, err := h.agent.Run(ctx, message)
+	reply, err := org.Agent.Run(ctx, message)
 	if err != nil {
-		log.Printf("chat: agent run failed: %v", err)
+		log.Printf("chat[%s]: agent run failed: %v", org.ID, err)
 		c.JSON(http.StatusBadGateway, gin.H{
 			"error": "Unable to process your request",
 		})

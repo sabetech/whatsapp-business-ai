@@ -7,14 +7,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"opk-whatsapp-ai/internal/agent"
 	"opk-whatsapp-ai/internal/app"
 	"opk-whatsapp-ai/internal/config"
 	"opk-whatsapp-ai/internal/handlers"
 	"opk-whatsapp-ai/internal/llm"
-	"opk-whatsapp-ai/internal/tools"
-	"opk-whatsapp-ai/internal/users"
-	"opk-whatsapp-ai/internal/whatsapp"
 )
 
 func main() {
@@ -23,50 +19,62 @@ func main() {
 		log.Fatalf("Load configuration: %v", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	setup, err := app.Build(ctx, cfg)
-	if err != nil {
-		log.Fatalf("Connect data source: %v", err)
-	}
-	log.Printf("Connected to %s data source", setup.Source.Kind())
-
 	llmClient := llm.NewClient(cfg.OpenRouterAPIKey, cfg.OpenRouterBaseURL, cfg.OpenRouterModel)
 
-	registry := tools.NewRegistry()
-	for _, tool := range setup.Tools {
-		if err := registry.Register(tool); err != nil {
-			log.Fatalf("Register tool: %v", err)
+	var orgs []*app.Org
+	for _, oc := range cfg.Orgs {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		org, err := app.BuildOrg(ctx, oc, llmClient, cfg.WhatsAppAPIVersion)
+		cancel()
+		if err != nil {
+			log.Fatalf("Set up organization: %v", err)
 		}
+		log.Printf("Organization %q: connected to %s data source", org.ID, org.Source.Kind())
+		orgs = append(orgs, org)
 	}
 
-	aiAgent := agent.New(llmClient, registry, cfg.Location, cfg.Currency, setup.Instructions)
+	registry, err := app.NewRegistry(orgs)
+	if err != nil {
+		log.Fatalf("Register organizations: %v", err)
+	}
 
-	// Initialize Gin.
 	router := gin.Default()
 
-	handlers.NewHealthHandler(setup.Source).RegisterRoutes(router)
-	handlers.NewChatHandler(aiAgent).RegisterRoutes(router, handlers.RequireAPIKey(cfg.ChatAPIKey))
+	var health []handlers.HealthOrg
+	for _, o := range registry.All() {
+		health = append(health, handlers.HealthOrg{ID: o.ID, Source: o.Source})
+	}
+	handlers.NewHealthHandler(health).RegisterRoutes(router)
+
+	handlers.NewChatHandler(func(key string) (handlers.ChatOrg, bool) {
+		o := registry.ByChatKey(key)
+		if o == nil {
+			return handlers.ChatOrg{}, false
+		}
+		return handlers.ChatOrg{ID: o.ID, Agent: o.Agent}, true
+	}).RegisterRoutes(router)
 
 	if cfg.WhatsAppEnabled {
-		if setup.PocketBase == nil {
-			log.Fatalf("WhatsApp sender lookup is not yet available for the %s data source", setup.Source.Kind())
+		waOrgs := map[string]handlers.WhatsAppOrg{}
+		for _, o := range registry.All() {
+			if o.WhatsApp == nil {
+				continue
+			}
+			waOrgs[o.PhoneNumberID] = handlers.WhatsAppOrg{
+				ID:        o.ID,
+				Messenger: o.WhatsApp,
+				Users:     o.Users,
+				Agent:     o.Agent,
+			}
+			log.Printf("Organization %q: WhatsApp number %s", o.ID, o.PhoneNumberID)
 		}
-		handlers.NewWhatsAppHandler(
-			whatsapp.NewClient(cfg.WhatsAppAccessToken, cfg.WhatsAppPhoneNumberID, cfg.WhatsAppAPIVersion),
-			users.NewDirectory(setup.PocketBase, cfg.DefaultCountryCode),
-			aiAgent,
-			cfg.WhatsAppPhoneNumberID,
-			cfg.WhatsAppVerifyToken,
-			cfg.WhatsAppAppSecret,
-		).RegisterRoutes(router)
+		handlers.NewWhatsAppHandler(waOrgs, cfg.WhatsAppVerifyToken, cfg.WhatsAppAppSecret).RegisterRoutes(router)
 		log.Println("WhatsApp webhook enabled at /webhook/whatsapp")
 	} else {
 		log.Println("WhatsApp not configured; webhook disabled")
 	}
 
-	log.Printf("%s server starting on port %s", cfg.AgentName, cfg.Port)
+	log.Printf("%s server starting on port %s with %d organization(s)", cfg.AgentName, cfg.Port, len(orgs))
 
 	if err := router.Run("127.0.0.1:" + cfg.Port); err != nil {
 		log.Fatalf("Failed to start server: %v", err)

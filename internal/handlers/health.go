@@ -1,19 +1,29 @@
 package handlers
 
 import (
+	"context"
+	"log"
 	"net/http"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/datasource"
 )
 
-type HealthHandler struct {
-	source datasource.Source
+// HealthOrg is one organization's data source, for health checks.
+type HealthOrg struct {
+	ID     string
+	Source datasource.Source
 }
 
-func NewHealthHandler(source datasource.Source) *HealthHandler {
-	return &HealthHandler{source: source}
+type HealthHandler struct {
+	orgs []HealthOrg
+}
+
+func NewHealthHandler(orgs []HealthOrg) *HealthHandler {
+	return &HealthHandler{orgs: orgs}
 }
 
 func (h *HealthHandler) RegisterRoutes(router *gin.Engine) {
@@ -30,18 +40,41 @@ func (h *HealthHandler) Health(c *gin.Context) {
 	})
 }
 
+type orgHealth struct {
+	Org    string `json:"org"`
+	Source string `json:"source"`
+	Status string `json:"status"`
+}
+
+// DataSourceHealth checks every organization's data source in parallel. It
+// answers 503 if any is unavailable. Error details go to the log only: the
+// endpoint is public.
 func (h *HealthHandler) DataSourceHealth(c *gin.Context) {
-	if err := h.source.Health(c.Request.Context()); err != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{
-			"status": "unavailable",
-			"source": h.source.Kind(),
-			"error":  err.Error(),
-		})
-		return
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	results := make([]orgHealth, len(h.orgs))
+	var wg sync.WaitGroup
+	for i, o := range h.orgs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := orgHealth{Org: o.ID, Source: o.Source.Kind(), Status: "ok"}
+			if err := o.Source.Health(ctx); err != nil {
+				log.Printf("health[%s]: %s unavailable: %v", o.ID, r.Source, err)
+				r.Status = "unavailable"
+			}
+			results[i] = r
+		}()
+	}
+	wg.Wait()
+
+	status, code := "ok", http.StatusOK
+	for _, r := range results {
+		if r.Status != "ok" {
+			status, code = "degraded", http.StatusServiceUnavailable
+		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"status": "ok",
-		"source": h.source.Kind(),
-	})
+	c.JSON(code, gin.H{"status": status, "orgs": results})
 }

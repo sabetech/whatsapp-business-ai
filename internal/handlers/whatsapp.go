@@ -51,33 +51,40 @@ type Responder interface {
 	RunForCaller(ctx context.Context, message string, caller agent.Caller) (string, error)
 }
 
-// WhatsAppHandler receives WhatsApp Cloud API webhooks and replies to
-// messages from registered users.
+// WhatsAppOrg is what the handler needs from one organization: its own
+// sender, user directory and agent.
+type WhatsAppOrg struct {
+	ID        string
+	Messenger Messenger
+	Users     UserFinder
+	Agent     Responder
+}
+
+// WhatsAppHandler receives WhatsApp Cloud API webhooks for every
+// organization's business number and replies to messages from each
+// organization's registered users.
 type WhatsAppHandler struct {
-	messenger   Messenger
-	users       UserFinder
-	agent       Responder
+	// orgs maps a business number's phone number ID to its organization.
+	// Messages sent to a number not listed here are ignored.
+	orgs        map[string]WhatsAppOrg
 	verifyToken string
 	appSecret   []byte
-	// phoneNumberID is this deployment's WhatsApp business number; messages
-	// addressed to any other number are ignored.
-	phoneNumberID string
 
 	seen *seenSet
 	sem  chan struct{}
 	wg   sync.WaitGroup
 }
 
-func NewWhatsAppHandler(messenger Messenger, users UserFinder, agent Responder, phoneNumberID, verifyToken, appSecret string) *WhatsAppHandler {
+// NewWhatsAppHandler creates the webhook handler. orgs maps each business
+// number's phone number ID to its organization; the verify token and app
+// secret belong to the single Meta app that receives all their webhooks.
+func NewWhatsAppHandler(orgs map[string]WhatsAppOrg, verifyToken, appSecret string) *WhatsAppHandler {
 	return &WhatsAppHandler{
-		messenger:     messenger,
-		users:         users,
-		agent:         agent,
-		phoneNumberID: phoneNumberID,
-		verifyToken:   verifyToken,
-		appSecret:     []byte(appSecret),
-		seen:          newSeenSet(time.Hour),
-		sem:           make(chan struct{}, maxConcurrentReplies),
+		orgs:        orgs,
+		verifyToken: verifyToken,
+		appSecret:   []byte(appSecret),
+		seen:        newSeenSet(time.Hour),
+		sem:         make(chan struct{}, maxConcurrentReplies),
 	}
 }
 
@@ -120,19 +127,28 @@ func (h *WhatsAppHandler) Receive(c *gin.Context) {
 		return
 	}
 
-	for _, msg := range payload.IncomingMessages(h.phoneNumberID) {
+	for _, in := range payload.IncomingMessages() {
+		// The business number the message was sent to decides the
+		// organization; the sender has no say in it.
+		org, ok := h.orgs[in.PhoneNumberID]
+		if !ok {
+			log.Printf("whatsapp: ignoring message for unknown business number %s", in.PhoneNumberID)
+			continue
+		}
+
+		msg := in.Message
 		// Meta retries deliveries; process each message ID once.
 		if msg.ID == "" || !h.seen.add(msg.ID) {
 			continue
 		}
 
 		h.wg.Add(1)
-		go func(msg whatsapp.Message) {
+		go func(org WhatsAppOrg, msg whatsapp.Message) {
 			defer h.wg.Done()
 			h.sem <- struct{}{}
 			defer func() { <-h.sem }()
-			h.handleMessage(msg)
-		}(msg)
+			h.handleMessage(org, msg)
+		}(org, msg)
 	}
 
 	c.Status(http.StatusOK)
@@ -141,35 +157,41 @@ func (h *WhatsAppHandler) Receive(c *gin.Context) {
 // Wait blocks until in-flight messages finish (used in tests and shutdown).
 func (h *WhatsAppHandler) Wait() { h.wg.Wait() }
 
-func (h *WhatsAppHandler) handleMessage(msg whatsapp.Message) {
+func (h *WhatsAppHandler) handleMessage(org WhatsAppOrg, msg whatsapp.Message) {
 	ctx, cancel := context.WithTimeout(context.Background(), whatsAppReplyTimeout)
 	defer cancel()
 
 	from := msg.From
 	masked := phone.Mask(from)
 
-	user, err := h.users.FindByPhone(ctx, from)
+	reply := func(body string) {
+		if err := org.Messenger.SendText(ctx, from, body); err != nil {
+			log.Printf("whatsapp[%s]: send to %s failed: %v", org.ID, masked, err)
+		}
+	}
+
+	user, err := org.Users.FindByPhone(ctx, from)
 	switch {
 	case errors.Is(err, users.ErrAmbiguous):
-		log.Printf("whatsapp: %s matches several users; denying", masked)
-		h.reply(ctx, from, msgNotRegistered)
+		log.Printf("whatsapp[%s]: %s matches several users; denying", org.ID, masked)
+		reply(msgNotRegistered)
 		return
 	case err != nil:
-		log.Printf("whatsapp: user lookup for %s failed: %v", masked, err)
-		h.reply(ctx, from, msgFailed)
+		log.Printf("whatsapp[%s]: user lookup for %s failed: %v", org.ID, masked, err)
+		reply(msgFailed)
 		return
 	case user == nil:
-		log.Printf("whatsapp: unregistered sender %s", masked)
-		h.reply(ctx, from, msgNotRegistered)
+		log.Printf("whatsapp[%s]: unregistered sender %s", org.ID, masked)
+		reply(msgNotRegistered)
 		return
 	}
 
-	if err := h.messenger.MarkRead(ctx, msg.ID); err != nil {
-		log.Printf("whatsapp: mark read failed: %v", err)
+	if err := org.Messenger.MarkRead(ctx, msg.ID); err != nil {
+		log.Printf("whatsapp[%s]: mark read failed: %v", org.ID, err)
 	}
 
 	if msg.Type != "text" || msg.Text == nil {
-		h.reply(ctx, from, msgTextOnly)
+		reply(msgTextOnly)
 		return
 	}
 
@@ -178,30 +200,24 @@ func (h *WhatsAppHandler) handleMessage(msg whatsapp.Message) {
 		return
 	}
 	if len(text) > maxWhatsAppMessage {
-		h.reply(ctx, from, msgTooLong)
+		reply(msgTooLong)
 		return
 	}
 
-	log.Printf("whatsapp: message %s from user %s (%s)", msg.ID, user.ID, user.Role)
+	log.Printf("whatsapp[%s]: message %s from user %s (%s)", org.ID, msg.ID, user.ID, user.Role)
 
-	answer, err := h.agent.RunForCaller(ctx, text, agent.Caller{
+	answer, err := org.Agent.RunForCaller(ctx, text, agent.Caller{
 		Name:    user.Name,
 		Role:    user.Role,
 		Channel: "whatsapp",
 	})
 	if err != nil {
-		log.Printf("whatsapp: agent failed for message %s: %v", msg.ID, err)
-		h.reply(ctx, from, msgFailed)
+		log.Printf("whatsapp[%s]: agent failed for message %s: %v", org.ID, msg.ID, err)
+		reply(msgFailed)
 		return
 	}
 
-	h.reply(ctx, from, answer)
-}
-
-func (h *WhatsAppHandler) reply(ctx context.Context, to, body string) {
-	if err := h.messenger.SendText(ctx, to, body); err != nil {
-		log.Printf("whatsapp: send to %s failed: %v", phone.Mask(to), err)
-	}
+	reply(answer)
 }
 
 // seenSet remembers message IDs for a while to drop duplicate deliveries.

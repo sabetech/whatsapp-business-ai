@@ -1,3 +1,11 @@
+// Package config loads the service configuration: settings shared by the
+// whole service (port, LLM, the Meta app) and one OrgConfig per
+// organization the service answers for.
+//
+// Organizations come from a JSON file named by ORGS_FILE (see orgs.go).
+// Without ORGS_FILE, the older single-business environment variables
+// (POCKETBASE_*, WHATSAPP_PHONE_NUMBER_ID, CHAT_API_KEY, ...) describe one
+// organization, so existing deployments keep working unchanged.
 package config
 
 import (
@@ -10,23 +18,9 @@ import (
 	"github.com/joho/godotenv"
 )
 
+// Config is the whole service's configuration.
 type Config struct {
 	Port string
-	// ChatAPIKey must be sent as "Authorization: Bearer <key>" to /api/chat.
-	ChatAPIKey string
-
-	// DataSource is the backend holding the business's data (DATA_SOURCE):
-	// "pocketbase" (default).
-	DataSource string
-
-	PocketBaseURL      string
-	PocketBaseEmail    string
-	PocketBasePassword string
-	// AllowedCollections restricts which collections (tables) the agent may
-	// read (ALLOWED_COLLECTIONS). Empty means every non-system collection.
-	AllowedCollections []string
-	// DeniedCollections are never readable (DENIED_COLLECTIONS).
-	DeniedCollections []string
 
 	OpenRouterAPIKey  string
 	OpenRouterBaseURL string
@@ -35,100 +29,159 @@ type Config struct {
 	AgentName     string
 	AgentLogLevel string
 
-	// Currency is the currency code amounts are recorded in (CURRENCY, e.g. GHS).
+	// WhatsApp Cloud API settings shared by every organization: one Meta app
+	// receives the webhooks for all business numbers. WhatsAppEnabled is true
+	// when any organization has a WhatsApp number.
+	WhatsAppEnabled     bool
+	WhatsAppAppSecret   string
+	WhatsAppVerifyToken string
+	WhatsAppAPIVersion  string
+
+	// Orgs are the organizations this service answers for.
+	Orgs []OrgConfig
+}
+
+// OrgConfig is one organization's settings, with secrets already resolved.
+type OrgConfig struct {
+	// ID is a short stable identifier (lowercase letters, digits, dashes),
+	// used in logs and URLs.
+	ID   string
+	Name string
+
+	// Profile selects the business-specific reports and instructions:
+	// "opk", or empty for the generic tools only.
+	Profile string
+
+	// DataSource is the backend holding the organization's data:
+	// "pocketbase".
+	DataSource         string
+	PocketBaseURL      string
+	PocketBaseEmail    string
+	PocketBasePassword string
+
+	// AllowedCollections restricts which collections (tables) the agent may
+	// read. Empty means every non-system collection.
+	AllowedCollections []string
+	// DeniedCollections are never readable.
+	DeniedCollections []string
+
+	// Currency is the currency code amounts are recorded in (e.g. GHS).
 	// Optional; when empty the agent does not name a currency.
 	Currency string
-
-	// WhatsApp Cloud API. WhatsAppEnabled is true when any WHATSAPP_* value
-	// is set, in which case all of them are required.
-	WhatsAppEnabled       bool
-	WhatsAppAccessToken   string
-	WhatsAppPhoneNumberID string
-	WhatsAppAppSecret     string
-	WhatsAppVerifyToken   string
-	WhatsAppAPIVersion    string
+	// Location is the organization's timezone, used to interpret dates.
+	Location *time.Location
 	// DefaultCountryCode (e.g. 233) turns local phone numbers into
 	// international form when matching WhatsApp senders to users.
 	DefaultCountryCode string
 
-	// Location is the business timezone used to interpret dates
-	// (BUSINESS_TIMEZONE, default Africa/Accra).
-	Location *time.Location
+	// ChatAPIKey authenticates this organization's callers of /api/chat
+	// ("Authorization: Bearer <key>"). Empty disables the HTTP chat API for
+	// the organization.
+	ChatAPIKey string
+
+	// WhatsAppPhoneNumberID is the organization's WhatsApp business number
+	// (Meta's phone number ID). Empty means no WhatsApp for this
+	// organization. Incoming messages are routed by this ID.
+	WhatsAppPhoneNumberID string
+	WhatsAppAccessToken   string
 }
 
+// HasWhatsApp reports whether the organization has a WhatsApp number.
+func (o *OrgConfig) HasWhatsApp() bool { return o.WhatsAppPhoneNumberID != "" }
+
 // Load reads configuration from the environment (and .env if present) and
-// validates that required values are set.
+// validates it.
 func Load() (*Config, error) {
 	_ = godotenv.Load()
 
 	cfg := &Config{
-		Port:               getEnv("PORT", "8085"),
-		ChatAPIKey:         getEnv("CHAT_API_KEY", ""),
+		Port:                getEnv("PORT", "8085"),
+		OpenRouterAPIKey:    getEnv("OPENROUTER_API_KEY", ""),
+		OpenRouterBaseURL:   getEnv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+		OpenRouterModel:     getEnv("OPENROUTER_MODEL", ""),
+		AgentName:           getEnv("AGENT_NAME", "opk-whatsapp-ai"),
+		AgentLogLevel:       getEnv("AGENT_LOG_LEVEL", "info"),
+		WhatsAppAppSecret:   getEnv("WHATSAPP_APP_SECRET", ""),
+		WhatsAppVerifyToken: getEnv("WHATSAPP_VERIFY_TOKEN", ""),
+		WhatsAppAPIVersion:  getEnv("WHATSAPP_API_VERSION", "v24.0"),
+	}
+
+	required := map[string]string{
+		"OPENROUTER_API_KEY": cfg.OpenRouterAPIKey,
+		"OPENROUTER_MODEL":   cfg.OpenRouterModel,
+	}
+	if err := checkRequired(required); err != nil {
+		return nil, err
+	}
+
+	var err error
+	if path := getEnv("ORGS_FILE", ""); path != "" {
+		cfg.Orgs, err = LoadOrgsFile(path, os.LookupEnv)
+	} else {
+		cfg.Orgs, err = legacyOrg()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	for _, o := range cfg.Orgs {
+		if o.HasWhatsApp() {
+			cfg.WhatsAppEnabled = true
+		}
+	}
+	if cfg.WhatsAppEnabled {
+		if err := checkRequired(map[string]string{
+			"WHATSAPP_APP_SECRET":   cfg.WhatsAppAppSecret,
+			"WHATSAPP_VERIFY_TOKEN": cfg.WhatsAppVerifyToken,
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	return cfg, nil
+}
+
+// legacyOrg builds the single organization described by the older
+// single-business environment variables.
+func legacyOrg() ([]OrgConfig, error) {
+	org := OrgConfig{
+		ID:                 "default",
+		Name:               getEnv("AGENT_NAME", "opk-whatsapp-ai"),
 		DataSource:         strings.ToLower(getEnv("DATA_SOURCE", "pocketbase")),
 		PocketBaseURL:      getEnv("POCKETBASE_URL", ""),
 		PocketBaseEmail:    getEnv("POCKETBASE_EMAIL", ""),
 		PocketBasePassword: getEnv("POCKETBASE_PASSWORD", ""),
 		// POCKETBASE_ALLOWED_COLLECTIONS is the older name, still honoured.
-		AllowedCollections: splitList(getEnv("ALLOWED_COLLECTIONS", getEnv("POCKETBASE_ALLOWED_COLLECTIONS", ""))),
-		DeniedCollections:  splitList(getEnv("DENIED_COLLECTIONS", "")),
-		OpenRouterAPIKey:   getEnv("OPENROUTER_API_KEY", ""),
-		OpenRouterBaseURL:  getEnv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
-		OpenRouterModel:    getEnv("OPENROUTER_MODEL", ""),
-		AgentName:          getEnv("AGENT_NAME", "opk-whatsapp-ai"),
-		AgentLogLevel:      getEnv("AGENT_LOG_LEVEL", "info"),
-		Currency:           strings.ToUpper(getEnv("CURRENCY", "")),
-
-		WhatsAppAccessToken:   getEnv("WHATSAPP_ACCESS_TOKEN", ""),
-		WhatsAppPhoneNumberID: getEnv("WHATSAPP_PHONE_NUMBER_ID", ""),
-		WhatsAppAppSecret:     getEnv("WHATSAPP_APP_SECRET", ""),
-		WhatsAppVerifyToken:   getEnv("WHATSAPP_VERIFY_TOKEN", ""),
-		WhatsAppAPIVersion:    getEnv("WHATSAPP_API_VERSION", "v24.0"),
+		AllowedCollections:    splitList(getEnv("ALLOWED_COLLECTIONS", getEnv("POCKETBASE_ALLOWED_COLLECTIONS", ""))),
+		DeniedCollections:     splitList(getEnv("DENIED_COLLECTIONS", "")),
+		Currency:              strings.ToUpper(getEnv("CURRENCY", "")),
 		DefaultCountryCode:    strings.TrimPrefix(getEnv("DEFAULT_COUNTRY_CODE", "233"), "+"),
+		ChatAPIKey:            getEnv("CHAT_API_KEY", ""),
+		WhatsAppPhoneNumberID: getEnv("WHATSAPP_PHONE_NUMBER_ID", ""),
+		WhatsAppAccessToken:   getEnv("WHATSAPP_ACCESS_TOKEN", ""),
 	}
 
-	whatsApp := map[string]string{
-		"WHATSAPP_ACCESS_TOKEN":    cfg.WhatsAppAccessToken,
-		"WHATSAPP_PHONE_NUMBER_ID": cfg.WhatsAppPhoneNumberID,
-		"WHATSAPP_APP_SECRET":      cfg.WhatsAppAppSecret,
-		"WHATSAPP_VERIFY_TOKEN":    cfg.WhatsAppVerifyToken,
-	}
-	for _, v := range whatsApp {
-		if v != "" {
-			cfg.WhatsAppEnabled = true
-		}
-	}
+	required := map[string]string{"CHAT_API_KEY": org.ChatAPIKey}
 
-	required := map[string]string{
-		"CHAT_API_KEY":       cfg.ChatAPIKey,
-		"OPENROUTER_API_KEY": cfg.OpenRouterAPIKey,
-		"OPENROUTER_MODEL":   cfg.OpenRouterModel,
-	}
-
-	switch cfg.DataSource {
+	switch org.DataSource {
 	case "pocketbase":
-		required["POCKETBASE_URL"] = cfg.PocketBaseURL
-		required["POCKETBASE_EMAIL"] = cfg.PocketBaseEmail
-		required["POCKETBASE_PASSWORD"] = cfg.PocketBasePassword
+		// The single-business PocketBase deployment is OPK.
+		org.Profile = "opk"
+		required["POCKETBASE_URL"] = org.PocketBaseURL
+		required["POCKETBASE_EMAIL"] = org.PocketBaseEmail
+		required["POCKETBASE_PASSWORD"] = org.PocketBasePassword
 	default:
-		return nil, fmt.Errorf("unsupported DATA_SOURCE %q: use pocketbase", cfg.DataSource)
+		return nil, fmt.Errorf("unsupported DATA_SOURCE %q: use pocketbase", org.DataSource)
 	}
 
-	if cfg.WhatsAppEnabled {
-		for k, v := range whatsApp {
-			required[k] = v
-		}
+	// Setting either WhatsApp value turns WhatsApp on and requires both.
+	if org.WhatsAppPhoneNumberID != "" || org.WhatsAppAccessToken != "" {
+		required["WHATSAPP_PHONE_NUMBER_ID"] = org.WhatsAppPhoneNumberID
+		required["WHATSAPP_ACCESS_TOKEN"] = org.WhatsAppAccessToken
 	}
 
-	var missing []string
-	for key, value := range required {
-		if value == "" {
-			missing = append(missing, key)
-		}
-	}
-
-	if len(missing) > 0 {
-		sort.Strings(missing)
-		return nil, fmt.Errorf("missing required configuration: %s", strings.Join(missing, ", "))
+	if err := checkRequired(required); err != nil {
+		return nil, err
 	}
 
 	tz := getEnv("BUSINESS_TIMEZONE", "Africa/Accra")
@@ -136,9 +189,23 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid BUSINESS_TIMEZONE %q: %w", tz, err)
 	}
-	cfg.Location = loc
+	org.Location = loc
 
-	return cfg, nil
+	return []OrgConfig{org}, nil
+}
+
+func checkRequired(values map[string]string) error {
+	var missing []string
+	for key, value := range values {
+		if value == "" {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("missing required configuration: %s", strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 func getEnv(key, fallback string) string {

@@ -52,17 +52,28 @@ type Message struct {
 	} `json:"text,omitempty"`
 }
 
-// IncomingMessages returns every user message in the payload sent to the
-// business number phoneNumberID, skipping delivery/read status updates and
-// messages for other numbers on the same WhatsApp Business Account.
-func (p *WebhookPayload) IncomingMessages(phoneNumberID string) []Message {
-	var msgs []Message
+// Incoming is a user message together with the business number it was
+// sent to.
+type Incoming struct {
+	// PhoneNumberID is Meta's ID for the business number that received the
+	// message; it identifies the organization.
+	PhoneNumberID string
+	Message       Message
+}
+
+// IncomingMessages returns every user message in the payload, tagged with
+// the business number it was sent to, skipping delivery/read status
+// updates.
+func (p *WebhookPayload) IncomingMessages() []Incoming {
+	var msgs []Incoming
 	for _, e := range p.Entry {
 		for _, c := range e.Changes {
-			if c.Field != "messages" || c.Value.Metadata.PhoneNumberID != phoneNumberID {
+			if c.Field != "messages" {
 				continue
 			}
-			msgs = append(msgs, c.Value.Messages...)
+			for _, m := range c.Value.Messages {
+				msgs = append(msgs, Incoming{PhoneNumberID: c.Value.Metadata.PhoneNumberID, Message: m})
+			}
 		}
 	}
 	return msgs

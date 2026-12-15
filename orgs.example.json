@@ -1,0 +1,23 @@
+{
+  "orgs": [
+    {
+      "id": "opk",
+      "name": "OPK",
+      "profile": "opk",
+      "currency": "GHS",
+      "timezone": "Africa/Accra",
+      "country_code": "233",
+      "chat_api_key_env": "OPK_CHAT_API_KEY",
+      "data_source": {
+        "type": "pocketbase",
+        "url": "http://127.0.0.1:8090",
+        "email": "assistant@example.com",
+        "password_env": "OPK_POCKETBASE_PASSWORD"
+      },
+      "whatsapp": {
+        "phone_number_id": "REPLACE_WITH_OPK_PHONE_NUMBER_ID",
+        "access_token_env": "OPK_WHATSAPP_ACCESS_TOKEN"
+      }
+    }
+  ]
+}

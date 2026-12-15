@@ -1,63 +1,64 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 )
 
-func TestRequireAPIKey(t *testing.T) {
+type namedRunner string
+
+func (n namedRunner) Run(_ context.Context, msg string) (string, error) {
+	return string(n) + ": " + msg, nil
+}
+
+func chatRouter() *gin.Engine {
 	gin.SetMode(gin.TestMode)
-
-	router := gin.New()
-	router.POST("/api/chat", RequireAPIKey("s3cret"), func(c *gin.Context) {
-		c.Status(http.StatusOK)
-	})
-
-	cases := []struct {
-		name   string
-		header string
-		want   int
-	}{
-		{"valid key", "Bearer s3cret", http.StatusOK},
-		{"missing header", "", http.StatusUnauthorized},
-		{"wrong key", "Bearer nope", http.StatusUnauthorized},
-		{"no bearer prefix", "s3cret", http.StatusUnauthorized},
-		{"key prefix only", "Bearer s3c", http.StatusUnauthorized},
+	keys := map[string]ChatOrg{
+		"opk-key":    {ID: "opk", Agent: namedRunner("opk")},
+		"school-key": {ID: "school", Agent: namedRunner("school")},
 	}
+	r := gin.New()
+	NewChatHandler(func(k string) (ChatOrg, bool) {
+		o, ok := keys[k]
+		return o, ok
+	}).RegisterRoutes(r)
+	return r
+}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/api/chat", nil)
-			if tc.header != "" {
-				req.Header.Set("Authorization", tc.header)
-			}
-			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, req)
+func chat(r *gin.Engine, header, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/api/chat", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if header != "" {
+		req.Header.Set("Authorization", header)
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
+}
 
-			if rec.Code != tc.want {
-				t.Errorf("status = %d, want %d", rec.Code, tc.want)
-			}
-		})
+func TestChatRejectsBadKeys(t *testing.T) {
+	r := chatRouter()
+	for _, h := range []string{"", "Bearer", "Bearer ", "Bearer nope", "opk-key", "Bearer opk-ke"} {
+		if rec := chat(r, h, `{"message":"hi"}`); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%q: status %d, want 401", h, rec.Code)
+		}
 	}
 }
 
-func TestRequireAPIKeyRejectsAllWhenKeyEmpty(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-
-	router := gin.New()
-	router.POST("/api/chat", RequireAPIKey(""), func(c *gin.Context) {
-		c.Status(http.StatusOK)
-	})
-
-	req := httptest.NewRequest(http.MethodPost, "/api/chat", nil)
-	req.Header.Set("Authorization", "Bearer ")
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusUnauthorized {
-		t.Errorf("status = %d, want 401", rec.Code)
+func TestChatKeyPicksOrganization(t *testing.T) {
+	r := chatRouter()
+	for key, want := range map[string]string{
+		"opk-key":    `{"reply":"opk: hi"}`,
+		"school-key": `{"reply":"school: hi"}`,
+	} {
+		rec := chat(r, "Bearer "+key, `{"message":"hi"}`)
+		if rec.Code != http.StatusOK || rec.Body.String() != want {
+			t.Errorf("%s: %d %s, want %s", key, rec.Code, rec.Body.String(), want)
+		}
 	}
 }

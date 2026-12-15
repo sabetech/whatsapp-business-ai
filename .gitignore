@@ -29,3 +29,6 @@ Thumbs.db
 
 # Client database dumps (schemas and data stay local)
 data/
+
+# Organization list for this machine (copy orgs.example.json)
+orgs.json
