@@ -29,6 +29,7 @@ func (s *School) StaffTools() []tools.Tool {
 		s.findStudentTool(),
 		s.attendanceTool(sc),
 		s.feesTool(sc),
+		s.feeBalancesTool(),
 		s.resultsTool(sc),
 		s.homeworkTool(sc),
 	}

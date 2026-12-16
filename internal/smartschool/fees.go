@@ -141,33 +141,45 @@ func (s *School) feesTool(sc Scope) tools.Tool {
 // feeLines reads the regular and transport fees of a student-session, with
 // payments applied.
 func (s *School) feeLines(ctx context.Context, studentSessionID int64) ([]*feeLine, error) {
-	type key struct{ master, feetype, transport int64 }
+	all, err := s.feeLinesWhere(ctx, "ss.id = ?", studentSessionID)
+	if err != nil {
+		return nil, err
+	}
+	return all[studentSessionID], nil
+}
+
+// feeLinesWhere reads the fees of every student-session matching where (a
+// condition on student_session, aliased ss), with payments applied, keyed by
+// student_session id. Each student's lines keep the order of feeLines.
+func (s *School) feeLinesWhere(ctx context.Context, where string, args ...any) (map[int64][]*feeLine, error) {
+	type key struct{ ss, master, feetype, transport int64 }
 	lines := map[key]*feeLine{}
-	var order []key
+	out := map[int64][]*feeLine{}
 
 	// Regular fees: the fee groups assigned to the student, each with its
 	// fee types. A system group (is_system = 1) carries a balance brought
 	// forward, whose amount is on student_fees_master.
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT m.id, m.is_system, m.amount, COALESCE(g.name, ''), COALESCE(ft.type, ''),
+		SELECT ss.id, m.id, m.is_system, m.amount, COALESCE(g.name, ''), COALESCE(ft.type, ''),
 		       gf.id, gf.amount, gf.due_date
 		FROM student_fees_master m
+		JOIN student_session ss ON ss.id = m.student_session_id
 		JOIN fee_session_groups fsg ON fsg.id = m.fee_session_group_id
 		JOIN fee_groups g ON g.id = fsg.fee_groups_id
 		JOIN fee_groups_feetype gf ON gf.fee_session_group_id = fsg.id
 		JOIN feetype ft ON ft.id = gf.feetype_id
-		WHERE m.student_session_id = ?
-		ORDER BY gf.due_date, m.id, gf.id`, studentSessionID)
+		WHERE `+where+`
+		ORDER BY ss.id, gf.due_date, m.id, gf.id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read fees: %w", err)
 	}
 	for rows.Next() {
-		var masterID, gfID int64
+		var ssID, masterID, gfID int64
 		var isSystem int
 		var masterAmount, gfAmount sql.NullFloat64
 		var group, typ string
 		var due sql.NullTime
-		if err := rows.Scan(&masterID, &isSystem, &masterAmount, &group, &typ, &gfID, &gfAmount, &due); err != nil {
+		if err := rows.Scan(&ssID, &masterID, &isSystem, &masterAmount, &group, &typ, &gfID, &gfAmount, &due); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -175,9 +187,9 @@ func (s *School) feeLines(ctx context.Context, studentSessionID int64) ([]*feeLi
 		if isSystem == 1 {
 			amount = masterAmount.Float64
 		}
-		k := key{master: masterID, feetype: gfID}
-		lines[k] = &feeLine{Group: group, Type: typ, Amount: amount, DueDate: dateString(due)}
-		order = append(order, k)
+		l := &feeLine{Group: group, Type: typ, Amount: amount, DueDate: dateString(due)}
+		lines[key{ss: ssID, master: masterID, feetype: gfID}] = l
+		out[ssID] = append(out[ssID], l)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -186,72 +198,77 @@ func (s *School) feeLines(ctx context.Context, studentSessionID int64) ([]*feeLi
 
 	// Transport fees: one per month, priced by the pickup point.
 	rows, err = s.db.QueryContext(ctx, `
-		SELECT tf.id, COALESCE(fm.month, ''), fm.due_date, rp.fees
+		SELECT ss.id, tf.id, COALESCE(fm.month, ''), fm.due_date, rp.fees
 		FROM student_transport_fees tf
+		JOIN student_session ss ON ss.id = tf.student_session_id
 		JOIN transport_feemaster fm ON fm.id = tf.transport_feemaster_id
 		LEFT JOIN route_pickup_point rp ON rp.id = tf.route_pickup_point_id
-		WHERE tf.student_session_id = ?
-		ORDER BY fm.due_date, tf.id`, studentSessionID)
+		WHERE `+where+`
+		ORDER BY ss.id, fm.due_date, tf.id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read transport fees: %w", err)
 	}
 	for rows.Next() {
-		var tfID int64
+		var ssID, tfID int64
 		var month string
 		var due sql.NullTime
 		var fees sql.NullFloat64
-		if err := rows.Scan(&tfID, &month, &due, &fees); err != nil {
+		if err := rows.Scan(&ssID, &tfID, &month, &due, &fees); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		k := key{transport: tfID}
-		lines[k] = &feeLine{Group: "Transport", Type: strings.TrimSpace("Transport " + month), Amount: fees.Float64, DueDate: dateString(due)}
-		order = append(order, k)
+		l := &feeLine{Group: "Transport", Type: strings.TrimSpace("Transport " + month), Amount: fees.Float64, DueDate: dateString(due)}
+		lines[key{ss: ssID, transport: tfID}] = l
+		out[ssID] = append(out[ssID], l)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
-	// Payments, matched to their fee line.
-	rows, err = s.db.QueryContext(ctx, `
-		SELECT COALESCE(d.student_fees_master_id, 0), COALESCE(d.fee_groups_feetype_id, 0),
-		       COALESCE(d.student_transport_fee_id, 0), COALESCE(d.amount_detail, '')
+	// Payments, matched to their fee line: a payment with a transport fee
+	// belongs to that transport fee, any other to its regular fee.
+	for _, q := range []string{`
+		SELECT ss.id, d.student_fees_master_id, COALESCE(d.fee_groups_feetype_id, 0), 0, COALESCE(d.amount_detail, '')
 		FROM student_fees_deposite d
-		LEFT JOIN student_fees_master m ON m.id = d.student_fees_master_id
-		LEFT JOIN student_transport_fees tf ON tf.id = d.student_transport_fee_id
-		WHERE m.student_session_id = ? OR tf.student_session_id = ?`, studentSessionID, studentSessionID)
+		JOIN student_fees_master m ON m.id = d.student_fees_master_id
+		JOIN student_session ss ON ss.id = m.student_session_id
+		WHERE COALESCE(d.student_transport_fee_id, 0) = 0 AND (` + where + `)`, `
+		SELECT ss.id, 0, 0, d.student_transport_fee_id, COALESCE(d.amount_detail, '')
+		FROM student_fees_deposite d
+		JOIN student_transport_fees tf ON tf.id = d.student_transport_fee_id
+		JOIN student_session ss ON ss.id = tf.student_session_id
+		WHERE ` + where} {
+		if err := s.applyPayments(ctx, q, args, func(ssID, master, feetype, transport int64) *feeLine {
+			return lines[key{ss: ssID, master: master, feetype: feetype, transport: transport}]
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *School) applyPayments(ctx context.Context, query string, args []any, line func(ss, master, feetype, transport int64) *feeLine) error {
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("read fee payments: %w", err)
+		return fmt.Errorf("read fee payments: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var master, feetype, transport int64
+		var ssID, master, feetype, transport int64
 		var detail string
-		if err := rows.Scan(&master, &feetype, &transport, &detail); err != nil {
-			return nil, err
+		if err := rows.Scan(&ssID, &master, &feetype, &transport, &detail); err != nil {
+			return err
 		}
-		k := key{master: master, feetype: feetype}
-		if transport != 0 {
-			k = key{transport: transport}
-		}
-		line := lines[k]
-		if line == nil {
+		l := line(ssID, master, feetype, transport)
+		if l == nil {
 			continue
 		}
 		for _, p := range parsePayments(detail) {
-			line.add(p)
+			l.add(p)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	out := make([]*feeLine, 0, len(order))
-	for _, k := range order {
-		out = append(out, lines[k])
-	}
-	return out, nil
+	return rows.Err()
 }
 
 func (s *School) feeSummary(e *enrolment, lines []*feeLine) map[string]any {

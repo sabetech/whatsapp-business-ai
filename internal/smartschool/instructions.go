@@ -41,4 +41,6 @@ For school-wide questions use the generic data tools. Key tables:
   exam_group_exam_results (get_marks).
 - homework: class_id, section_id, session_id, subject_id, homework_date,
   submit_date.
-- Fee balances need the student_fees tool: payments are stored as text.`)
+- Fees: payments are stored as text, so never total fees with the generic
+  tools. Use student_fees for one student and fee_balances for anything
+  across students (who owes, who owes the most, what a class owes).`)

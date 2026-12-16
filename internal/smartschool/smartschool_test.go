@@ -341,3 +341,68 @@ func TestStaffGenericQueryOnSchoolSchema(t *testing.T) {
 		t.Error("national ID column readable")
 	}
 }
+
+func TestFeeBalances(t *testing.T) {
+	f := newFixture(t)
+	staff := f.school.StaffTools()
+
+	res, err := run(t, staff, "fee_balances", `{}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Ama: 1300 due, 800 paid, 50 discount, 450 owed (350 overdue). Yaw:
+	// 1100 due, 1000 paid, 100 owed (not yet due). Kofi: no fees. The
+	// inactive student and last session's enrolment don't count.
+	tot := res["totals"].(map[string]any)
+	if tot["students"] != 3.0 || tot["students_owing"] != 2.0 || tot["amount"] != 2400.0 || tot["paid"] != 1800.0 ||
+		tot["discount"] != 50.0 || tot["balance"] != 550.0 || tot["overdue"] != 350.0 {
+		t.Errorf("totals = %v", tot)
+	}
+	list := res["students"].([]any)
+	if len(list) != 2 || list[0].(map[string]any)["name"] != "Ama Mensah" || list[0].(map[string]any)["balance"] != 450.0 ||
+		list[1].(map[string]any)["name"] != "Yaw Boateng" || list[1].(map[string]any)["balance"] != 100.0 {
+		t.Errorf("students = %v", list)
+	}
+	classes := res["by_class"].([]any)
+	if len(classes) != 2 {
+		t.Fatalf("by_class = %v", classes)
+	}
+	if a := classes[0].(map[string]any); a["class"] != "JHS 1 A" || a["students"] != 2.0 || a["students_owing"] != 2.0 || a["balance"] != 550.0 {
+		t.Errorf("JHS 1 A = %v", a)
+	}
+
+	// The per-student tool agrees.
+	one, _ := run(t, staff, "student_fees", `{"student_id": 3}`)
+	if one["totals"].(map[string]any)["balance"] != 100.0 {
+		t.Errorf("student_fees for Yaw = %v", one["totals"])
+	}
+
+	res, _ = run(t, staff, "fee_balances", `{"overdue_only": true}`)
+	if list := res["students"].([]any); len(list) != 1 || list[0].(map[string]any)["name"] != "Ama Mensah" {
+		t.Errorf("overdue only = %v", list)
+	}
+
+	res, _ = run(t, staff, "fee_balances", `{"class": " jhs 1 ", "section": "b"}`)
+	if tot := res["totals"].(map[string]any); tot["students"] != 1.0 || tot["balance"] != 0.0 || len(res["students"].([]any)) != 0 {
+		t.Errorf("JHS 1 B = %v", res)
+	}
+
+	res, _ = run(t, staff, "fee_balances", `{"limit": 1}`)
+	if len(res["students"].([]any)) != 1 || res["note"] == nil {
+		t.Errorf("limit 1 = %v", res)
+	}
+
+	if _, err := run(t, staff, "fee_balances", `{"class": "Form 9"}`); err == nil || !strings.Contains(err.Error(), "JHS 1") {
+		t.Errorf("unknown class: %v (should list the school's classes)", err)
+	}
+	if _, err := run(t, staff, "fee_balances", `{"section": "A"}`); err == nil {
+		t.Error("section without class was accepted")
+	}
+
+	// Parents never get it.
+	for _, tool := range f.school.ParentTools([]int64{1}) {
+		if tool.Definition.Function.Name == "fee_balances" {
+			t.Fatal("parents have fee_balances")
+		}
+	}
+}
