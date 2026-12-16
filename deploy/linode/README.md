@@ -8,6 +8,31 @@ The new service replaces the old OPK bot on the same server, in Docker, next to 
 
 The AWS setup in `deploy/terraform` is for later, when traffic justifies it.
 
+**Before you start:**
+
+- Use Compose v2 (`docker compose`, with a space). The old `docker-compose` 1.x can't recreate containers on Docker 25 and later (it fails with `KeyError: 'ContainerConfig'`). If `docker compose version` fails, install the plugin as one file:
+
+  ```sh
+  sudo mkdir -p /usr/local/lib/docker/cli-plugins
+  sudo curl -fsSL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64" \
+    -o /usr/local/lib/docker/cli-plugins/docker-compose
+  sudo chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+  ```
+
+- Build the image on your own computer and copy it over, so the server never compiles anything (that takes several hundred MB of memory):
+
+  ```sh
+  # on your computer, from the repository root
+  docker buildx build --platform linux/amd64 -t opk-whatsapp-ai:local --load .
+  docker save opk-whatsapp-ai:local | gzip > opk-whatsapp-ai-$(git rev-parse --short HEAD)-amd64.tar.gz
+  scp opk-whatsapp-ai-*-amd64.tar.gz YOU@YOUR_SERVER:~
+
+  # on the server
+  gunzip -c ~/opk-whatsapp-ai-*-amd64.tar.gz | sudo docker load
+  ```
+
+  Then start with `--no-build` everywhere below instead of `--build`. Building on the server with `--build` also works if it has the memory and the `docker buildx` plugin.
+
 ## Phase 1: replace the old bot, OPK only
 
 The new code still reads the old single-business settings, so OPK's existing `.env` works unchanged and nothing changes in Meta.
@@ -25,14 +50,18 @@ The new code still reads the old single-business settings, so OPK's existing `.e
    chmod 600 deploy/linode/.env
    ```
 
-   Any `PORT` or `LISTEN_HOST` in it is ignored: `docker-compose.yml` sets them. Values in quotes are fine.
+   Any `PORT` or `LISTEN_HOST` in it is ignored: `docker-compose.yml` sets them.
+
+   **Put any value that contains `$` in single quotes**, e.g. `PASSWORD='abc$123'`. Compose treats `$name` as a variable, even inside double quotes, and silently cuts it out. `sudo docker compose config > /dev/null` warns about each one; when it prints nothing, the file is fine.
+
+   The file is readable only by its owner, so reading a value from it needs `sudo`, e.g. `sudo grep '^CHAT_API_KEY=' .env`.
 
 3. **Build and start:**
 
    ```sh
    cd deploy/linode
-   docker compose up -d --build
-   docker compose logs -f        # Ctrl-C to stop watching
+   sudo docker compose up -d --no-build     # or --build to compile on the server
+   sudo docker compose logs -f              # Ctrl-C to stop watching
    ```
 
    The log should say `Organization "default": connected to pocketbase data source`.
@@ -82,13 +111,17 @@ The new code still reads the old single-business settings, so OPK's existing `.e
    ORGS_FILE=/config/orgs.json
    ```
 
-   With `ORGS_FILE` set, the old single-business variables (`CHAT_API_KEY`, `POCKETBASE_*`, `WHATSAPP_PHONE_NUMBER_ID`, ...) are ignored, so move OPK's values into the names its entry uses (e.g. `OPK_CHAT_API_KEY`). The shared ones stay: `OPENROUTER_*`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`.
+   With `ORGS_FILE` set, the old single-business variables are no longer read on their own. The simplest way to keep OPK working is to point its entry at the names already in `.env`: `"chat_api_key_env": "CHAT_API_KEY"`, `"password_env": "POCKETBASE_PASSWORD"`, `"access_token_env": "WHATSAPP_ACCESS_TOKEN"`, and copy `POCKETBASE_EMAIL` and `WHATSAPP_PHONE_NUMBER_ID` into the file as plain values. The shared settings stay as they are: `OPENROUTER_*`, `WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`.
+
+   Every `*_env` field holds the **name** of a variable, never the secret itself: the file is world-readable. A school without its WhatsApp number yet can leave out its `whatsapp` section and be tested through `/api/chat` with its own chat key.
+
+   Check the file before restarting: `python3 -m json.tool config/orgs.json > /dev/null && echo ok`.
 
 4. **Restart:**
 
    ```sh
-   docker compose up -d
-   docker compose logs -f
+   sudo docker compose up -d --no-build --force-recreate
+   sudo docker compose logs -f
    ```
 
    Each organization logs `connected`. If the school's database can't be reached, the school logs why and keeps retrying; OPK carries on regardless.
@@ -98,9 +131,12 @@ The new code still reads the old single-business settings, so OPK's existing `.e
 ## Updating
 
 ```sh
-git pull
-cd deploy/linode && docker compose up -d --build
+git pull                                  # brings docker-compose.yml up to date
+# copy and load the new image as in "Before you start", built from the same commit
+cd deploy/linode && sudo docker compose up -d --no-build --force-recreate
 ```
+
+`git pull` alone doesn't change the running program; only a new image does.
 
 Replies in progress finish before the old container stops (up to 25 seconds).
 
