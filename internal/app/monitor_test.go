@@ -76,7 +76,7 @@ func TestOrgStartsWithoutItsDataSource(t *testing.T) {
 	if _, err := org.FindByPhone(context.Background(), "233200000000"); !errors.Is(err, datasource.ErrUnavailable) {
 		t.Errorf("FindByPhone err = %v", err)
 	}
-	if _, err := org.Run(context.Background(), "hi"); !errors.Is(err, datasource.ErrUnavailable) {
+	if _, err := org.RunForCaller(context.Background(), "hi", agent.Caller{}); !errors.Is(err, datasource.ErrUnavailable) {
 		t.Errorf("Run err = %v", err)
 	}
 	if _, err := org.AgentFor(&users.User{Kind: users.KindStaff}); !errors.Is(err, datasource.ErrUnavailable) {

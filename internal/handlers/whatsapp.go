@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/agent"
+	"opk-whatsapp-ai/internal/conversation"
 	"opk-whatsapp-ai/internal/datasource"
 	"opk-whatsapp-ai/internal/phone"
 	"opk-whatsapp-ai/internal/queue"
@@ -36,6 +37,7 @@ const (
 	msgTooLong       = "Sorry, that message is too long. Please keep questions under 4,000 characters."
 	msgFailed        = "Sorry, I couldn't process your request right now. Please try again shortly."
 	msgUnavailable   = "Sorry, I can't reach the records right now. Please try again in a little while."
+	msgReset         = "Okay, let's start fresh. What would you like to know?"
 )
 
 // Messenger sends WhatsApp messages.
@@ -81,17 +83,24 @@ type WhatsAppHandler struct {
 	queue       Enqueuer
 	verifyToken string
 	appSecret   []byte
+	// conversations remembers recent exchanges per person; nil forgets
+	// every message.
+	conversations *conversation.Store
 }
 
 // NewWhatsAppHandler creates the webhook handler. orgs maps each business
 // number's phone number ID to its organization; the verify token and app
 // secret belong to the single Meta app that receives all their webhooks.
-func NewWhatsAppHandler(orgs map[string]WhatsAppOrg, q Enqueuer, verifyToken, appSecret string) *WhatsAppHandler {
+//
+// conversations keeps each person's recent exchanges so follow-up
+// questions make sense; nil answers every message on its own.
+func NewWhatsAppHandler(orgs map[string]WhatsAppOrg, q Enqueuer, verifyToken, appSecret string, conversations *conversation.Store) *WhatsAppHandler {
 	return &WhatsAppHandler{
-		orgs:        orgs,
-		queue:       q,
-		verifyToken: verifyToken,
-		appSecret:   []byte(appSecret),
+		orgs:          orgs,
+		queue:         q,
+		verifyToken:   verifyToken,
+		appSecret:     []byte(appSecret),
+		conversations: conversations,
 	}
 }
 
@@ -221,6 +230,25 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 		return
 	}
 
+	// One conversation per person and identity in this organization: the
+	// key never lets one person's history reach another, or follow a
+	// number whose user changes (e.g. from staff to parent).
+	key := strings.Join([]string{"whatsapp", org.ID, from, user.Kind, user.ID, user.Role}, "\x00")
+	conv, err := h.conversations.Begin(ctx, key)
+	if err != nil {
+		// Earlier messages from the same person took the whole reply time.
+		log.Printf("whatsapp[%s]: gave up waiting for %s's earlier messages: %v", org.ID, masked, err)
+		reply(msgFailed)
+		return
+	}
+	defer conv.End()
+
+	if conversation.IsReset(text) {
+		conv.Reset()
+		reply(msgReset)
+		return
+	}
+
 	responder, err := org.AgentFor(user)
 	switch {
 	case errors.Is(err, datasource.ErrUnavailable):
@@ -243,6 +271,7 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 		Name:    user.Name,
 		Role:    user.Role,
 		Channel: "whatsapp",
+		History: conv.History(),
 	})
 	if err != nil {
 		log.Printf("whatsapp[%s]: agent failed for message %s: %v", org.ID, msg.ID, err)
@@ -250,5 +279,6 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 		return
 	}
 
+	conv.Add(text, answer)
 	reply(answer)
 }

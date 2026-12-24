@@ -6,11 +6,13 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+
+	"opk-whatsapp-ai/internal/agent"
 )
 
 // Runner answers a message from the HTTP API.
 type Runner interface {
-	Run(ctx context.Context, message string) (string, error)
+	RunForCaller(ctx context.Context, message string, caller agent.Caller) (string, error)
 }
 
 // ChatOrg is what the chat API needs from one organization.

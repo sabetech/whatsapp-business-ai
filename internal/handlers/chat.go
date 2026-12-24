@@ -5,31 +5,45 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"opk-whatsapp-ai/internal/agent"
+	"opk-whatsapp-ai/internal/conversation"
 	"opk-whatsapp-ai/internal/datasource"
 )
 
 // ChatHandler serves the HTTP chat API. Each request is answered by the
 // organization RequireOrgKey resolved from its API key.
 type ChatHandler struct {
-	lookup ChatOrgLookup
+	lookup        ChatOrgLookup
+	conversations *conversation.Store
 }
 
-func NewChatHandler(lookup ChatOrgLookup) *ChatHandler {
-	return &ChatHandler{lookup: lookup}
+// NewChatHandler creates the chat API. A request that sends a
+// conversation_id continues that conversation from conversations; nil
+// answers every request on its own.
+func NewChatHandler(lookup ChatOrgLookup, conversations *conversation.Store) *ChatHandler {
+	return &ChatHandler{lookup: lookup, conversations: conversations}
 }
 
 type ChatRequest struct {
 	Message string `json:"message" binding:"required"`
+	// ConversationID, when set, continues the conversation with that id
+	// (chosen by the caller, within its organization). Omitted: the
+	// message is answered on its own.
+	ConversationID string `json:"conversation_id"`
 }
 
 type ChatResponse struct {
-	Reply string `json:"reply"`
+	Reply          string `json:"reply"`
+	ConversationID string `json:"conversation_id,omitempty"`
 }
+
+var conversationIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,100}$`)
 
 // RegisterRoutes mounts the chat endpoint behind organization key checks.
 func (h *ChatHandler) RegisterRoutes(router *gin.Engine) {
@@ -64,7 +78,30 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Second)
 	defer cancel()
 
-	reply, err := org.Agent.Run(ctx, message)
+	var conv *conversation.Session
+	if id := req.ConversationID; id != "" {
+		if !conversationIDPattern.MatchString(id) {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "conversation_id must be 1 to 100 letters, digits or . _ : -",
+			})
+			return
+		}
+		var err error
+		conv, err = h.conversations.Begin(ctx, "api\x00"+org.ID+"\x00"+id)
+		if err != nil {
+			c.JSON(http.StatusConflict, gin.H{
+				"error": "An earlier message in this conversation is still being answered",
+			})
+			return
+		}
+		defer conv.End()
+	}
+
+	var history []agent.Turn
+	if conv != nil {
+		history = conv.History()
+	}
+	reply, err := org.Agent.RunForCaller(ctx, message, agent.Caller{History: history})
 	if errors.Is(err, datasource.ErrUnavailable) {
 		log.Printf("chat[%s]: data source unavailable", org.ID)
 		c.JSON(http.StatusServiceUnavailable, gin.H{
@@ -80,7 +117,11 @@ func (h *ChatHandler) Chat(c *gin.Context) {
 		return
 	}
 
+	if conv != nil {
+		conv.Add(message, reply)
+	}
 	c.JSON(http.StatusOK, ChatResponse{
-		Reply: reply,
+		Reply:          reply,
+		ConversationID: req.ConversationID,
 	})
 }

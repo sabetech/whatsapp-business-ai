@@ -17,6 +17,7 @@ import (
 
 	"opk-whatsapp-ai/internal/app"
 	"opk-whatsapp-ai/internal/config"
+	"opk-whatsapp-ai/internal/conversation"
 	"opk-whatsapp-ai/internal/dedupe"
 	"opk-whatsapp-ai/internal/handlers"
 	"opk-whatsapp-ai/internal/llm"
@@ -77,6 +78,11 @@ func main() {
 
 	router := gin.Default()
 
+	// Recent exchanges, so follow-up questions make sense. Memory only:
+	// a restart starts everyone afresh.
+	conversations := conversation.New(conversation.DefaultIdle)
+	go conversations.Run(monitorCtx)
+
 	var health []handlers.HealthOrg
 	for _, o := range registry.All() {
 		health = append(health, handlers.HealthOrg{ID: o.ID, Kind: o.SourceKind(), Check: o.Health})
@@ -89,7 +95,7 @@ func main() {
 			return handlers.ChatOrg{}, false
 		}
 		return handlers.ChatOrg{ID: o.ID, Agent: o}, true
-	}).RegisterRoutes(router)
+	}, conversations).RegisterRoutes(router)
 
 	var (
 		consumerDone = make(chan struct{})
@@ -124,7 +130,7 @@ func main() {
 			}
 			log.Printf("Organization %q: WhatsApp number %s", o.ID, o.PhoneNumberID)
 		}
-		wa := handlers.NewWhatsAppHandler(waOrgs, q, cfg.WhatsAppVerifyToken, cfg.WhatsAppAppSecret)
+		wa := handlers.NewWhatsAppHandler(waOrgs, q, cfg.WhatsAppVerifyToken, cfg.WhatsAppAppSecret, conversations)
 		wa.RegisterRoutes(router)
 		log.Println("WhatsApp webhook enabled at /webhook/whatsapp")
 

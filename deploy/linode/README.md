@@ -140,6 +140,17 @@ cd deploy/linode && sudo docker compose up -d --no-build --force-recreate
 
 Replies in progress finish before the old container stops (up to 25 seconds).
 
+## Conversations
+
+The assistant remembers each person's last 10 questions and answers, so follow-ups like "and her attendance?" work. A conversation ends after 30 minutes without a message, or when the person sends "reset" or "start over". Conversations are kept in memory only: a restart or deploy starts everyone afresh.
+
+`/api/chat` remembers only when the caller sends its own `conversation_id` (letters, digits, `. _ : -`, up to 100 characters) with each message:
+
+```sh
+curl -s -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"message":"And last month?","conversation_id":"test-1"}' http://127.0.0.1:8086/api/chat
+```
+
 ## Checking on it
 
 - Logs: `docker compose logs -f --since 1h`

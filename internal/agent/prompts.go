@@ -36,6 +36,15 @@ const whatsAppFormatting = `Format replies for WhatsApp:
 - Keep replies short and scannable on a phone; lead with the answer.
 - For lists of items, use one line per item, e.g. "- ABC MINI 330: 22 units (2,992)".`
 
+// continuingConversation explains the earlier messages sent with a
+// follow-up question.
+const continuingConversation = `This conversation is continuing: the earlier questions and your answers
+come before the latest message. Use them to understand follow-ups such as
+"what about her attendance?", "and that class?" or "last week instead".
+Earlier answers do not keep the records you looked up, so call the tools
+again for any figures you need; never repeat or recalculate numbers from
+memory. If the latest message starts a new topic, just answer it.`
+
 // callerPrompt describes the caller and channel, if known.
 func callerPrompt(c Caller) string {
 	var b strings.Builder
@@ -44,6 +53,9 @@ func callerPrompt(c Caller) string {
 	}
 	if c.Channel == "whatsapp" {
 		b.WriteString("\n\n" + whatsAppFormatting)
+	}
+	if len(c.History) > 0 {
+		b.WriteString("\n\n" + continuingConversation)
 	}
 	return b.String()
 }

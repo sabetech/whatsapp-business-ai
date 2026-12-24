@@ -9,18 +9,26 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"opk-whatsapp-ai/internal/agent"
+	"opk-whatsapp-ai/internal/conversation"
 	"opk-whatsapp-ai/internal/datasource"
 )
 
 type namedRunner string
 
-func (n namedRunner) Run(_ context.Context, msg string) (string, error) {
-	return string(n) + ": " + msg, nil
+// RunForCaller answers "<org>: <message>", followed by the earlier
+// questions it was given, if any.
+func (n namedRunner) RunForCaller(_ context.Context, msg string, c agent.Caller) (string, error) {
+	reply := string(n) + ": " + msg
+	for _, t := range c.History {
+		reply += " | after " + t.User
+	}
+	return reply, nil
 }
 
 type downRunner struct{}
 
-func (downRunner) Run(context.Context, string) (string, error) {
+func (downRunner) RunForCaller(context.Context, string, agent.Caller) (string, error) {
 	return "", datasource.ErrUnavailable
 }
 
@@ -35,7 +43,7 @@ func chatRouter() *gin.Engine {
 	NewChatHandler(func(k string) (ChatOrg, bool) {
 		o, ok := keys[k]
 		return o, ok
-	}).RegisterRoutes(r)
+	}, conversation.New(conversation.DefaultIdle)).RegisterRoutes(r)
 	return r
 }
 
@@ -79,5 +87,34 @@ func TestChatOrgUnavailable(t *testing.T) {
 	}
 	if rec := chat(r, "Bearer opk-key", `{"message":"hi"}`); rec.Code != http.StatusOK {
 		t.Errorf("other organization: status %d", rec.Code)
+	}
+}
+
+func TestChatConversation(t *testing.T) {
+	r := chatRouter()
+	ask := func(key, body string) string {
+		t.Helper()
+		rec := chat(r, "Bearer "+key, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", body, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	ask("opk-key", `{"message":"q1","conversation_id":"c1"}`)
+	if got := ask("opk-key", `{"message":"q2","conversation_id":"c1"}`); !strings.Contains(got, "q2 | after q1") || !strings.Contains(got, `"conversation_id":"c1"`) {
+		t.Errorf("continued conversation = %s", got)
+	}
+	// No id: answered on its own, as before.
+	if got := ask("opk-key", `{"message":"q3"}`); strings.Contains(got, "after") || strings.Contains(got, "conversation_id") {
+		t.Errorf("message without conversation_id = %s", got)
+	}
+	// The same id in another organization is another conversation.
+	if got := ask("school-key", `{"message":"q4","conversation_id":"c1"}`); strings.Contains(got, "after") {
+		t.Errorf("other organization saw the conversation: %s", got)
+	}
+
+	if rec := chat(r, "Bearer opk-key", `{"message":"q","conversation_id":"bad id!"}`); rec.Code != http.StatusBadRequest {
+		t.Errorf("invalid conversation_id: %d", rec.Code)
 	}
 }

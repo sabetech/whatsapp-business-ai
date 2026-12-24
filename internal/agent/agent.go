@@ -53,6 +53,16 @@ type Caller struct {
 	Name    string
 	Role    string
 	Channel string // e.g. "whatsapp"; empty for the HTTP API
+	// History is the conversation so far, oldest first. Empty starts a
+	// new conversation.
+	History []Turn
+}
+
+// Turn is one earlier exchange: what the person asked and what the
+// assistant answered. Only the text is kept, not the data tools returned.
+type Turn struct {
+	User      string
+	Assistant string
 }
 
 // Run answers a message from the HTTP API.
@@ -62,16 +72,17 @@ func (a *Agent) Run(ctx context.Context, userMessage string) (string, error) {
 
 // RunForCaller answers a message, tailoring the reply to the caller and channel.
 func (a *Agent) RunForCaller(ctx context.Context, userMessage string, caller Caller) (string, error) {
-	messages := []llm.Message{
-		{
-			Role:    "system",
-			Content: buildSystemPrompt(a.core, time.Now().In(a.loc), a.currency, a.instructions) + callerPrompt(caller),
-		},
-		{
-			Role:    "user",
-			Content: userMessage,
-		},
+	messages := []llm.Message{{
+		Role:    "system",
+		Content: buildSystemPrompt(a.core, time.Now().In(a.loc), a.currency, a.instructions) + callerPrompt(caller),
+	}}
+	for _, t := range caller.History {
+		messages = append(messages,
+			llm.Message{Role: "user", Content: t.User},
+			llm.Message{Role: "assistant", Content: t.Assistant},
+		)
 	}
+	messages = append(messages, llm.Message{Role: "user", Content: userMessage})
 
 	definitions := a.registry.Definitions()
 

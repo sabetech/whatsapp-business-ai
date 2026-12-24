@@ -329,13 +329,14 @@ func (o *Org) FindByPhone(ctx context.Context, number string) (*users.User, erro
 	return rt.users.FindByPhone(ctx, number)
 }
 
-// Run answers a chat API message with the organization's agent.
-func (o *Org) Run(ctx context.Context, message string) (string, error) {
+// RunForCaller answers a chat API message with the main agent (the staff
+// agent for a school), continuing caller.History.
+func (o *Org) RunForCaller(ctx context.Context, message string, caller agent.Caller) (string, error) {
 	rt, err := o.current()
 	if err != nil {
 		return "", err
 	}
-	return rt.agent.Run(ctx, message)
+	return rt.agent.RunForCaller(ctx, message, caller)
 }
 
 // Agent returns the main agent (the staff agent for a school).

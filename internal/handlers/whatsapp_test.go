@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/agent"
+	"opk-whatsapp-ai/internal/conversation"
 	"opk-whatsapp-ai/internal/datasource"
 	"opk-whatsapp-ai/internal/dedupe"
 	"opk-whatsapp-ai/internal/queue"
@@ -97,7 +98,7 @@ func newTestHandler(orgs map[string]WhatsAppOrg) (*gin.Engine, *testHandler) {
 	gin.SetMode(gin.TestMode)
 	q := queue.NewMemory(100)
 	h := &testHandler{
-		WhatsAppHandler: NewWhatsAppHandler(orgs, q, "verify-me", testSecret),
+		WhatsAppHandler: NewWhatsAppHandler(orgs, q, "verify-me", testSecret, conversation.New(conversation.DefaultIdle)),
 		q:               q,
 		store:           dedupe.NewMemory(),
 	}
@@ -267,7 +268,7 @@ func TestWhatsAppRoutesByBusinessNumber(t *testing.T) {
 // A full queue must make the webhook fail so Meta delivers it again.
 func TestWhatsAppQueueFullAsksMetaToRetry(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	h := NewWhatsAppHandler(map[string]WhatsAppOrg{"pn": {ID: "opk"}}, queue.NewMemory(1), "verify-me", testSecret)
+	h := NewWhatsAppHandler(map[string]WhatsAppOrg{"pn": {ID: "opk"}}, queue.NewMemory(1), "verify-me", testSecret, nil)
 	r := gin.New()
 	h.RegisterRoutes(r)
 
@@ -337,5 +338,58 @@ func TestWhatsAppOrgOutageIsIsolated(t *testing.T) {
 	}
 	if got := opkM.sent["233241234567"]; len(got) != 1 || got[0] != "answer to: hello" {
 		t.Errorf("OPK reply = %v", got)
+	}
+}
+
+func TestWhatsAppConversationContinues(t *testing.T) {
+	m := &fakeMessenger{}
+	a := &fakeAgent{}
+	u := fakeUsers{
+		"233241234567": {ID: "u1", Name: "Ama", Role: "staff"},
+		"233200000000": {ID: "u2", Name: "Kofi", Role: "staff"},
+	}
+	r, h := newTestHandler(map[string]WhatsAppOrg{
+		"pn": {ID: "opk", Messenger: m, Users: u, AgentFor: agentFor(a)},
+	})
+	send := func(from, id, text string) {
+		t.Helper()
+		body := textWebhook(from, id, text)
+		if code := post(r, body, sign(body)); code != http.StatusOK {
+			t.Fatalf("post: %d", code)
+		}
+		h.Wait()
+	}
+	history := func(i int) []agent.Turn {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.callers[i].History
+	}
+
+	send("233241234567", "m1", "How much does Ama owe?")
+	send("233241234567", "m2", "And her attendance?")
+	if h := history(1); len(h) != 1 || h[0].User != "How much does Ama owe?" || h[0].Assistant != "answer to: How much does Ama owe?" {
+		t.Fatalf("follow-up history = %+v", h)
+	}
+
+	// Someone else's conversation is their own.
+	send("233200000000", "m3", "Hello")
+	if h := history(2); len(h) != 0 {
+		t.Fatalf("another person saw %+v", h)
+	}
+
+	// "reset" clears it without asking the assistant.
+	send("233241234567", "m4", "Start over")
+	a.mu.Lock()
+	calls := len(a.callers)
+	a.mu.Unlock()
+	if calls != 3 {
+		t.Fatalf("reset reached the assistant")
+	}
+	if got := m.sent["233241234567"]; got[len(got)-1] != msgReset {
+		t.Fatalf("reset reply = %q", got[len(got)-1])
+	}
+	send("233241234567", "m5", "Who owes the most?")
+	if h := history(3); len(h) != 0 {
+		t.Fatalf("after reset history = %+v", h)
 	}
 }
