@@ -68,6 +68,20 @@ type orgEntry struct {
 		PhoneNumberID  string `json:"phone_number_id"`
 		AccessTokenEnv string `json:"access_token_env"`
 	} `json:"whatsapp"`
+
+	Billing *struct {
+		FreeDays             int    `json:"free_days"`
+		Currency             string `json:"currency"`
+		MonthlyQuestionLimit int    `json:"monthly_question_limit"`
+		PaystackSecretKeyEnv string `json:"paystack_secret_key_env"`
+		ReceiptEmailDomain   string `json:"receipt_email_domain"`
+		Plans                []struct {
+			ID     string  `json:"id"`
+			Label  string  `json:"label"`
+			Amount float64 `json:"amount"`
+			Days   int     `json:"days"`
+		} `json:"plans"`
+	} `json:"billing"`
 }
 
 var orgIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
@@ -216,6 +230,49 @@ func ParseOrgs(data []byte, lookup LookupFunc) ([]OrgConfig, error) {
 			if org.WhatsAppAccessToken, err = secret(e.ID, "whatsapp.access_token_env", e.WhatsApp.AccessTokenEnv, true); err != nil {
 				return nil, err
 			}
+		}
+
+		if e.Billing != nil {
+			b := e.Billing
+			bc := &BillingConfig{
+				FreeDays:     b.FreeDays,
+				Currency:     strings.ToUpper(strings.TrimSpace(b.Currency)),
+				MonthlyLimit: b.MonthlyQuestionLimit,
+				EmailDomain:  strings.TrimSpace(b.ReceiptEmailDomain),
+			}
+			if bc.Currency == "" {
+				bc.Currency = org.Currency
+			}
+			switch {
+			case org.Profile != "smartschool":
+				return nil, fmt.Errorf("organization %q: billing is only for school parents (profile smartschool)", e.ID)
+			case !org.HasWhatsApp():
+				return nil, fmt.Errorf("organization %q: billing needs a whatsapp number", e.ID)
+			case bc.FreeDays < 0 || bc.MonthlyLimit < 0:
+				return nil, fmt.Errorf("organization %q: billing.free_days and billing.monthly_question_limit cannot be negative", e.ID)
+			case bc.Currency == "":
+				return nil, fmt.Errorf("organization %q: billing.currency is required", e.ID)
+			case !strings.Contains(bc.EmailDomain, ".") || strings.ContainsAny(bc.EmailDomain, "@ "):
+				return nil, fmt.Errorf("organization %q: billing.receipt_email_domain must be a domain such as example.com", e.ID)
+			case len(b.Plans) == 0:
+				return nil, fmt.Errorf("organization %q: billing.plans needs at least one plan", e.ID)
+			}
+			planIDs := map[string]bool{}
+			for _, p := range b.Plans {
+				plan := BillingPlan{ID: strings.TrimSpace(p.ID), Label: strings.TrimSpace(p.Label), Amount: p.Amount, Days: p.Days}
+				if plan.ID == "" || plan.Label == "" || plan.Amount <= 0 || plan.Days <= 0 {
+					return nil, fmt.Errorf("organization %q: each billing plan needs an id, a label, an amount and days above 0", e.ID)
+				}
+				if planIDs[plan.ID] {
+					return nil, fmt.Errorf("organization %q: billing plan %q is defined twice", e.ID, plan.ID)
+				}
+				planIDs[plan.ID] = true
+				bc.Plans = append(bc.Plans, plan)
+			}
+			if bc.PaystackSecretKey, err = secret(e.ID, "billing.paystack_secret_key_env", b.PaystackSecretKeyEnv, true); err != nil {
+				return nil, err
+			}
+			org.Billing = bc
 		}
 
 		orgs = append(orgs, org)

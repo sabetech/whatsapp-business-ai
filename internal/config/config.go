@@ -59,6 +59,10 @@ type Config struct {
 	// with one.
 	WorkersPerOrg int
 
+	// BillingDB is the SQLite file holding parent subscriptions, used when
+	// an organization has billing.
+	BillingDB string
+
 	// Orgs are the organizations this service answers for.
 	Orgs []OrgConfig
 }
@@ -119,6 +123,31 @@ type OrgConfig struct {
 	// organization. Incoming messages are routed by this ID.
 	WhatsAppPhoneNumberID string
 	WhatsAppAccessToken   string
+
+	// Billing charges the organization's parents a subscription on
+	// WhatsApp. Nil: the service is free.
+	Billing *BillingConfig
+}
+
+// BillingConfig is an organization's parent subscription.
+type BillingConfig struct {
+	// FreeDays is the free trial from a family's first message.
+	FreeDays int
+	Currency string
+	Plans    []BillingPlan
+	// MonthlyLimit caps each phone's questions per month; 0: no limit.
+	MonthlyLimit      int
+	PaystackSecretKey string
+	// EmailDomain builds the receipt email Paystack requires.
+	EmailDomain string
+}
+
+// BillingPlan is a subscription a parent can buy.
+type BillingPlan struct {
+	ID     string
+	Label  string
+	Amount float64 // in major units, e.g. 10 (GHS)
+	Days   int
 }
 
 // HasWhatsApp reports whether the organization has a WhatsApp number.
@@ -144,6 +173,7 @@ func Load() (*Config, error) {
 		SQSQueueURL:         getEnv("SQS_QUEUE_URL", ""),
 		Dedupe:              strings.ToLower(getEnv("DEDUPE", "memory")),
 		DedupeTable:         getEnv("DEDUPE_TABLE", ""),
+		BillingDB:           getEnv("BILLING_DB", "/data/billing.db"),
 	}
 
 	workers, err := strconv.Atoi(getEnv("WORKERS", "4"))

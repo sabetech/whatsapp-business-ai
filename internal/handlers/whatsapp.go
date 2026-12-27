@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/agent"
+	"opk-whatsapp-ai/internal/billing"
 	"opk-whatsapp-ai/internal/conversation"
 	"opk-whatsapp-ai/internal/datasource"
 	"opk-whatsapp-ai/internal/phone"
@@ -66,6 +67,15 @@ type WhatsAppOrg struct {
 	// parent, one limited to their children). users.ErrNotPermitted
 	// refuses the user.
 	AgentFor func(u *users.User) (Responder, error)
+	// Billing charges parents a subscription; nil: free for everyone.
+	Billing Gatekeeper
+}
+
+// Gatekeeper decides whether a user may ask a question (e.g. whether a
+// parent's subscription is active) and counts answered questions.
+type Gatekeeper interface {
+	Gate(ctx context.Context, number string, u *users.User) (billing.Decision, error)
+	Answered(ctx context.Context, number string, u *users.User)
 }
 
 // Enqueuer stores incoming messages until a worker answers them.
@@ -249,6 +259,22 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 		return
 	}
 
+	note := ""
+	if org.Billing != nil {
+		decision, err := org.Billing.Gate(ctx, from, user)
+		if err != nil {
+			log.Printf("whatsapp[%s]: subscription check for %s failed: %v", org.ID, masked, err)
+			reply(msgFailed)
+			return
+		}
+		if !decision.Allowed {
+			log.Printf("whatsapp[%s]: %s (%s) has no active subscription; sent payment options", org.ID, user.ID, user.Role)
+			reply(decision.Reply)
+			return
+		}
+		note = decision.Note
+	}
+
 	responder, err := org.AgentFor(user)
 	switch {
 	case errors.Is(err, datasource.ErrUnavailable):
@@ -280,5 +306,11 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 	}
 
 	conv.Add(text, answer)
+	if org.Billing != nil {
+		org.Billing.Answered(ctx, from, user)
+	}
+	if note != "" {
+		answer += "\n\n" + note
+	}
 	reply(answer)
 }

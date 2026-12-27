@@ -45,6 +45,17 @@
       "whatsapp": {
         "phone_number_id": "REPLACE_WITH_SCHOOL_PHONE_NUMBER_ID",
         "access_token_env": "SCHOOL_WHATSAPP_ACCESS_TOKEN"
+      },
+      "billing": {
+        "free_days": 30,
+        "currency": "GHS",
+        "monthly_question_limit": 150,
+        "paystack_secret_key_env": "PAYSTACK_SECRET_KEY",
+        "receipt_email_domain": "example.com",
+        "plans": [
+          { "id": "month", "label": "1 month", "amount": 10, "days": 30 },
+          { "id": "term", "label": "1 term (3 months)", "amount": 25, "days": 91 }
+        ]
       }
     }
   ]

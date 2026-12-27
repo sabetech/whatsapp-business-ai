@@ -25,6 +25,9 @@ services:
     volumes:
       # Holds orgs.json once you serve more than one organization.
       - ./config:/config:ro
+      # Parent subscriptions and payments (billing.db). Must be writable by
+      # the service's user: sudo chown 65532:65532 data
+      - ./data:/data
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

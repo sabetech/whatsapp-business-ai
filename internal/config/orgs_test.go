@@ -113,3 +113,41 @@ func TestParseMySQLOrg(t *testing.T) {
 		}
 	}
 }
+
+func TestParseBilling(t *testing.T) {
+	data := `{"orgs": [{"id": "school", "profile": "smartschool", "currency": "GHS",
+	  "data_source": {"type": "mysql", "host": "db", "database": "ss", "user": "ro", "password_env": "SCH_PB_PASSWORD"},
+	  "whatsapp": {"phone_number_id": "222", "access_token_env": "SCH_WA_TOKEN"},
+	  "billing": {"free_days": 30, "monthly_question_limit": 150, "paystack_secret_key_env": "PAYSTACK_KEY",
+	              "receipt_email_domain": "example.com",
+	              "plans": [{"id": "month", "label": "1 month", "amount": 10, "days": 30},
+	                        {"id": "term", "label": "1 term", "amount": 25, "days": 91}]}}]}`
+	lookup := func(k string) (string, bool) {
+		if k == "PAYSTACK_KEY" {
+			return "sk_test_x", true
+		}
+		return testEnv(k)
+	}
+	orgs, err := ParseOrgs([]byte(data), lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := orgs[0].Billing
+	if b == nil || b.FreeDays != 30 || b.Currency != "GHS" || b.MonthlyLimit != 150 || b.PaystackSecretKey != "sk_test_x" ||
+		b.EmailDomain != "example.com" || len(b.Plans) != 2 || b.Plans[1].Amount != 25 || b.Plans[1].Days != 91 {
+		t.Fatalf("billing = %+v", b)
+	}
+
+	for _, bad := range []string{
+		strings.Replace(data, `"PAYSTACK_KEY"`, `"NOPE"`, 1),
+		strings.Replace(data, `"profile": "smartschool"`, `"profile": "opk"`, 1),
+		strings.Replace(data, `"amount": 10`, `"amount": 0`, 1),
+		strings.Replace(data, `"id": "term"`, `"id": "month"`, 1),
+		strings.Replace(data, `"example.com"`, `"me@example.com"`, 1),
+		strings.Replace(data, `"currency": "GHS",`, ``, 1),
+	} {
+		if _, err := ParseOrgs([]byte(bad), lookup); err == nil {
+			t.Errorf("accepted: %s", bad)
+		}
+	}
+}

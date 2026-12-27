@@ -151,6 +151,35 @@ curl -s -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"message":"And last month?","conversation_id":"test-1"}' http://127.0.0.1:8086/api/chat
 ```
 
+## Parent subscriptions
+
+A school can charge parents for the assistant on WhatsApp. Staff are never charged. Add a `billing` section to the school's entry in `config/orgs.json` (see `orgs.example.json`):
+
+- **Free trial:** `free_days` from the family's first message. A child enrolled later joins the family's trial and does not restart it.
+- **Plans:** `plans` lists what parents can buy, in major units (`"amount": 10` is GHS 10).
+- **One payment per family:** a payment covers every child of the parent who paid, so the other parent's phone is covered too.
+- **Fair use:** `monthly_question_limit` caps each phone's questions per calendar month. Use 0 for no limit.
+- **Paystack email:** Paystack needs an email for every payment, and parents don't give one. The service makes one from `receipt_email_domain`, like `p3f2a…@yourdomain.com`, without the phone number in it. Use a domain you own.
+
+When access ends, a parent's next message gets a payment link for each plan. Links work with Mobile Money or card. When Paystack confirms a payment, the parent is thanked on WhatsApp and can carry on. If that notice is ever missed, the parent's next message checks with Paystack. New parents are welcomed with their free period. Parents are reminded, at most once a day, in the last 3 days of their free or paid period. Each payment sends the parent's phone number to Paystack, in the payment's metadata, so you can find it in Paystack's dashboard.
+
+Setup:
+
+1. **Paystack account.** Use a Ghana business account with Mobile Money enabled. Start with the **test** secret key (`sk_test_…`) and switch to the live key (`sk_live_…`) when it works.
+2. **Secret.** Add the key to `.env`, under the name the file gives in `paystack_secret_key_env`:
+   ```
+   PAYSTACK_SECRET_KEY=sk_test_...
+   ```
+3. **Webhook.** In Paystack, under Settings → API Keys & Webhooks, set the webhook URL to `https://whatsapp-opk-ai.firstlovegallery.com/webhook/paystack`. Test and live have separate URLs; set both.
+4. **Storage.** Subscriptions are kept in `deploy/linode/data/billing.db`, which survives restarts and deploys. Create the folder once, owned by the service's user:
+   ```sh
+   mkdir -p data && sudo chown 65532:65532 data
+   ```
+   Back this file up. It is the record of who has paid.
+5. Restart with `sudo docker compose up -d --no-build --force-recreate`. The log shows `parents subscribe (30 free days)` and `Paystack webhook enabled`.
+
+To test without waiting a month, set `"free_days": 0` while using the test key. Your next message as a parent then gets the payment links, and Paystack's test Mobile Money number completes the payment. Remember that a test number must be on a student's record to be treated as a parent.
+
 ## Checking on it
 
 - Logs: `docker compose logs -f --since 1h`

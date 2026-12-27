@@ -16,11 +16,13 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/app"
+	"opk-whatsapp-ai/internal/billing"
 	"opk-whatsapp-ai/internal/config"
 	"opk-whatsapp-ai/internal/conversation"
 	"opk-whatsapp-ai/internal/dedupe"
 	"opk-whatsapp-ai/internal/handlers"
 	"opk-whatsapp-ai/internal/llm"
+	"opk-whatsapp-ai/internal/paystack"
 	"opk-whatsapp-ai/internal/queue"
 	"opk-whatsapp-ai/internal/users"
 )
@@ -115,12 +117,25 @@ func main() {
 			log.Printf("Warning: DEDUPE=memory is only safe with a single server; use DEDUPE=dynamodb when running several")
 		}
 
+		billingStore, err := openBilling(cfg)
+		if err != nil {
+			log.Fatalf("Open billing database: %v", err)
+		}
+		if billingStore != nil {
+			defer billingStore.Close()
+		}
+		orgConfigs := map[string]config.OrgConfig{}
+		for _, oc := range cfg.Orgs {
+			orgConfigs[oc.ID] = oc
+		}
+
 		waOrgs := map[string]handlers.WhatsAppOrg{}
+		var payOrgs []handlers.PaystackOrg
 		for _, o := range registry.All() {
 			if o.WhatsApp == nil {
 				continue
 			}
-			waOrgs[o.PhoneNumberID] = handlers.WhatsAppOrg{
+			wo := handlers.WhatsAppOrg{
 				ID:        o.ID,
 				Messenger: o.WhatsApp,
 				Users:     o,
@@ -128,7 +143,20 @@ func main() {
 					return o.AgentFor(u)
 				},
 			}
+			if oc := orgConfigs[o.ID]; oc.Billing != nil {
+				svc := newBilling(oc, billingStore)
+				wo.Billing = svc
+				payOrgs = append(payOrgs, handlers.PaystackOrg{
+					ID: o.ID, Secret: oc.Billing.PaystackSecretKey, Payments: svc, Messenger: o.WhatsApp,
+				})
+				log.Printf("Organization %q: parents subscribe (%d free days)", o.ID, oc.Billing.FreeDays)
+			}
+			waOrgs[o.PhoneNumberID] = wo
 			log.Printf("Organization %q: WhatsApp number %s", o.ID, o.PhoneNumberID)
+		}
+		if len(payOrgs) > 0 {
+			handlers.NewPaystackHandler(payOrgs).RegisterRoutes(router)
+			log.Println("Paystack webhook enabled at /webhook/paystack")
 		}
 		wa := handlers.NewWhatsAppHandler(waOrgs, q, cfg.WhatsAppVerifyToken, cfg.WhatsAppAppSecret, conversations)
 		wa.RegisterRoutes(router)
@@ -214,6 +242,35 @@ wait:
 			log.Printf("Organization %q: running without its data source; its users are told to try later until it connects", o.ID)
 		}
 	}
+}
+
+// openBilling opens the subscription database when any organization
+// charges its parents.
+func openBilling(cfg *config.Config) (*billing.Store, error) {
+	for _, oc := range cfg.Orgs {
+		if oc.Billing != nil {
+			return billing.OpenStore(cfg.BillingDB)
+		}
+	}
+	return nil, nil
+}
+
+func newBilling(oc config.OrgConfig, store *billing.Store) *billing.Service {
+	b := oc.Billing
+	plans := make([]billing.Plan, len(b.Plans))
+	for i, p := range b.Plans {
+		plans[i] = billing.Plan{ID: p.ID, Label: p.Label, Amount: billing.ToMinor(p.Amount), Days: p.Days}
+	}
+	return billing.New(billing.Config{
+		OrgID:        oc.ID,
+		OrgName:      oc.Name,
+		FreeDays:     b.FreeDays,
+		Currency:     b.Currency,
+		Plans:        plans,
+		MonthlyLimit: b.MonthlyLimit,
+		EmailDomain:  b.EmailDomain,
+		Location:     oc.Location,
+	}, store, paystack.NewClient(b.PaystackSecretKey, ""))
 }
 
 // buildQueue creates the message queue and duplicate store from the
