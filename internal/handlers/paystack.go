@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"opk-whatsapp-ai/internal/billing"
+	"opk-whatsapp-ai/internal/monitor"
 	"opk-whatsapp-ai/internal/paystack"
 	"opk-whatsapp-ai/internal/phone"
 )
@@ -33,8 +34,12 @@ type PaystackOrg struct {
 // PaystackHandler receives Paystack webhooks for every organization that
 // takes payments.
 type PaystackHandler struct {
-	orgs []PaystackOrg
+	orgs    []PaystackOrg
+	monitor *monitor.Monitor
 }
+
+// SetMonitor records payments and payment failures in m.
+func (h *PaystackHandler) SetMonitor(m *monitor.Monitor) { h.monitor = m }
 
 func NewPaystackHandler(orgs []PaystackOrg) *PaystackHandler {
 	return &PaystackHandler{orgs: orgs}
@@ -63,6 +68,8 @@ func (h *PaystackHandler) Receive(c *gin.Context) {
 	}
 	if len(signed) == 0 {
 		log.Printf("paystack: rejected webhook with invalid signature")
+		h.monitor.Record(monitor.Event{Channel: "paystack", Outcome: monitor.WebhookRefused,
+			Error: "invalid signature: check the Paystack secret key in .env"})
 		c.Status(http.StatusUnauthorized)
 		return
 	}
@@ -86,13 +93,21 @@ func (h *PaystackHandler) Receive(c *gin.Context) {
 		}
 		if err != nil {
 			log.Printf("paystack[%s]: confirm payment %s: %v", o.ID, ev.Data.Reference, err)
+			h.monitor.Record(monitor.Event{Org: o.ID, Channel: "paystack", Outcome: monitor.PaymentFailed,
+				Error: "payment " + ev.Data.Reference + ": " + err.Error()})
 			c.Status(http.StatusInternalServerError)
 			return
 		}
-		if number != "" && o.Messenger != nil {
-			if err := o.Messenger.SendText(c.Request.Context(), number, message); err != nil {
-				log.Printf("paystack[%s]: thank %s on WhatsApp: %v", o.ID, phone.Mask(number), err)
+		if number != "" {
+			pe := monitor.Event{Org: o.ID, Channel: "paystack", Outcome: monitor.PaymentReceived,
+				Role: "parent", User: phone.Mask(number)}
+			if o.Messenger != nil {
+				if err := o.Messenger.SendText(c.Request.Context(), number, message); err != nil {
+					log.Printf("paystack[%s]: thank %s on WhatsApp: %v", o.ID, phone.Mask(number), err)
+					pe.Error = "payment applied, but the WhatsApp thank-you failed: " + err.Error()
+				}
 			}
+			h.monitor.Record(pe)
 		}
 		c.Status(http.StatusOK)
 		return

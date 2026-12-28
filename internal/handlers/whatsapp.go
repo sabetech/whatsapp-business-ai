@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -17,6 +18,8 @@ import (
 	"opk-whatsapp-ai/internal/billing"
 	"opk-whatsapp-ai/internal/conversation"
 	"opk-whatsapp-ai/internal/datasource"
+	"opk-whatsapp-ai/internal/llm"
+	"opk-whatsapp-ai/internal/monitor"
 	"opk-whatsapp-ai/internal/phone"
 	"opk-whatsapp-ai/internal/queue"
 	"opk-whatsapp-ai/internal/users"
@@ -96,7 +99,12 @@ type WhatsAppHandler struct {
 	// conversations remembers recent exchanges per person; nil forgets
 	// every message.
 	conversations *conversation.Store
+	// monitor records each message's outcome; nil records nothing.
+	monitor *monitor.Monitor
 }
+
+// SetMonitor records every message's outcome in m.
+func (h *WhatsAppHandler) SetMonitor(m *monitor.Monitor) { h.monitor = m }
 
 // NewWhatsAppHandler creates the webhook handler. orgs maps each business
 // number's phone number ID to its organization; the verify token and app
@@ -145,6 +153,8 @@ func (h *WhatsAppHandler) Receive(c *gin.Context) {
 
 	if !whatsapp.ValidSignature(body, c.GetHeader("X-Hub-Signature-256"), h.appSecret) {
 		log.Printf("whatsapp: rejected webhook with invalid signature")
+		h.monitor.Record(monitor.Event{Channel: "whatsapp", Outcome: monitor.WebhookRefused,
+			Error: "invalid signature: check WHATSAPP_APP_SECRET matches the Meta app"})
 		c.Status(http.StatusUnauthorized)
 		return
 	}
@@ -158,6 +168,8 @@ func (h *WhatsAppHandler) Receive(c *gin.Context) {
 	for _, in := range payload.IncomingMessages() {
 		if _, ok := h.orgs[in.PhoneNumberID]; !ok {
 			log.Printf("whatsapp: ignoring message for unknown business number %s", in.PhoneNumberID)
+			h.monitor.Record(monitor.Event{Channel: "whatsapp", Outcome: monitor.UnknownNumber,
+				Error: "message for business number " + in.PhoneNumberID + ", which no organization has in orgs.json"})
 			continue
 		}
 		if in.Message.ID == "" {
@@ -167,6 +179,8 @@ func (h *WhatsAppHandler) Receive(c *gin.Context) {
 		job := queue.Job{PhoneNumberID: in.PhoneNumberID, Message: in.Message}
 		if err := h.queue.Enqueue(c.Request.Context(), job); err != nil {
 			log.Printf("whatsapp: enqueue message %s failed: %v", in.Message.ID, err)
+			h.monitor.Record(monitor.Event{Org: h.orgs[in.PhoneNumberID].ID, Channel: "whatsapp",
+				Outcome: monitor.EnqueueFailed, User: phone.Mask(in.Message.From), Error: err.Error()})
 			c.Status(http.StatusServiceUnavailable)
 			return
 		}
@@ -188,15 +202,43 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 
 	ctx, cancel := context.WithTimeout(ctx, WhatsAppReplyTimeout)
 	defer cancel()
+	ctx, usage := llm.WithUsage(ctx)
 
 	msg := job.Message
-
 	from := msg.From
 	masked := phone.Mask(from)
+
+	// What happened, recorded for the dashboard when Process returns.
+	ev := monitor.Event{Time: time.Now(), Org: org.ID, Channel: "whatsapp", User: masked}
+	set := func(outcome string, err error) {
+		ev.Outcome = outcome
+		if err != nil {
+			ev.Error = err.Error()
+		}
+	}
+	defer func() {
+		if ev.Outcome == "" {
+			return // nothing to record (e.g. an empty message)
+		}
+		u := usage.Snapshot()
+		ev.Duration = time.Since(ev.Time)
+		ev.LLMCalls, ev.LLMFailed = u.Calls, u.FailedCalls
+		ev.PromptTokens, ev.CompletionTokens, ev.Cost = u.PromptTokens, u.CompletionTokens, u.Cost
+		h.monitor.Record(ev)
+	}()
 
 	reply := func(body string) {
 		if err := org.Messenger.SendText(ctx, from, body); err != nil {
 			log.Printf("whatsapp[%s]: send to %s failed: %v", org.ID, masked, err)
+			if ev.Outcome != "" && monitor.Level(ev.Outcome) != monitor.LevelFailed {
+				ev.Error = "after " + ev.Outcome + ": " + err.Error()
+			} else if ev.Error != "" {
+				err = fmt.Errorf("%s; then the reply failed: %w", ev.Error, err)
+				ev.Error = err.Error()
+			} else {
+				ev.Error = err.Error()
+			}
+			ev.Outcome = monitor.SendFailed
 		}
 	}
 
@@ -206,27 +248,33 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 		// Answer at once: this organization's data source is down, and
 		// waiting on it would hold a worker other organizations need.
 		log.Printf("whatsapp[%s]: data source unavailable; told %s to try later", org.ID, masked)
+		set(monitor.Unavailable, err)
 		reply(msgUnavailable)
 		return
 	case errors.Is(err, users.ErrAmbiguous):
 		log.Printf("whatsapp[%s]: %s matches several users; denying", org.ID, masked)
+		set(monitor.NotRegistered, err)
 		reply(msgNotRegistered)
 		return
 	case err != nil:
 		log.Printf("whatsapp[%s]: user lookup for %s failed: %v", org.ID, masked, err)
+		set(monitor.LookupFailed, err)
 		reply(msgFailed)
 		return
 	case user == nil:
 		log.Printf("whatsapp[%s]: unregistered sender %s", org.ID, masked)
+		set(monitor.NotRegistered, nil)
 		reply(msgNotRegistered)
 		return
 	}
+	ev.Role = user.Role
 
 	if err := org.Messenger.MarkRead(ctx, msg.ID); err != nil {
 		log.Printf("whatsapp[%s]: mark read failed: %v", org.ID, err)
 	}
 
 	if msg.Type != "text" || msg.Text == nil {
+		set(monitor.TextOnly, nil)
 		reply(msgTextOnly)
 		return
 	}
@@ -236,6 +284,7 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 		return
 	}
 	if len(text) > maxWhatsAppMessage {
+		set(monitor.TooLong, nil)
 		reply(msgTooLong)
 		return
 	}
@@ -248,6 +297,7 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 	if err != nil {
 		// Earlier messages from the same person took the whole reply time.
 		log.Printf("whatsapp[%s]: gave up waiting for %s's earlier messages: %v", org.ID, masked, err)
+		set(monitor.Busy, err)
 		reply(msgFailed)
 		return
 	}
@@ -255,6 +305,7 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 
 	if conversation.IsReset(text) {
 		conv.Reset()
+		set(monitor.Reset, nil)
 		reply(msgReset)
 		return
 	}
@@ -264,11 +315,20 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 		decision, err := org.Billing.Gate(ctx, from, user)
 		if err != nil {
 			log.Printf("whatsapp[%s]: subscription check for %s failed: %v", org.ID, masked, err)
+			set(monitor.BillingFailed, err)
 			reply(msgFailed)
 			return
 		}
 		if !decision.Allowed {
 			log.Printf("whatsapp[%s]: %s (%s) has no active subscription; sent payment options", org.ID, user.ID, user.Role)
+			switch decision.Reason {
+			case billing.ReasonLimit:
+				set(monitor.Limit, nil)
+			case billing.ReasonNoLink:
+				set(monitor.LinkFailed, errors.New("no payment link could be created; see the log"))
+			default:
+				set(monitor.Paywall, nil)
+			}
 			reply(decision.Reply)
 			return
 		}
@@ -279,14 +339,17 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 	switch {
 	case errors.Is(err, datasource.ErrUnavailable):
 		log.Printf("whatsapp[%s]: data source unavailable; told %s to try later", org.ID, masked)
+		set(monitor.Unavailable, err)
 		reply(msgUnavailable)
 		return
 	case errors.Is(err, users.ErrNotPermitted):
 		log.Printf("whatsapp[%s]: user %s (%s) is not permitted", org.ID, user.ID, user.Role)
+		set(monitor.NotPermitted, nil)
 		reply(msgNotRegistered)
 		return
 	case err != nil:
 		log.Printf("whatsapp[%s]: choose agent for %s: %v", org.ID, user.ID, err)
+		set(monitor.AgentFailed, err)
 		reply(msgFailed)
 		return
 	}
@@ -299,8 +362,15 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 		Channel: "whatsapp",
 		History: conv.History(),
 	})
+	if errors.Is(err, datasource.ErrUnavailable) {
+		log.Printf("whatsapp[%s]: data source unavailable during message %s", org.ID, msg.ID)
+		set(monitor.Unavailable, err)
+		reply(msgUnavailable)
+		return
+	}
 	if err != nil {
 		log.Printf("whatsapp[%s]: agent failed for message %s: %v", org.ID, msg.ID, err)
+		set(monitor.AgentFailed, err)
 		reply(msgFailed)
 		return
 	}
@@ -312,5 +382,6 @@ func (h *WhatsAppHandler) Process(ctx context.Context, job queue.Job) {
 	if note != "" {
 		answer += "\n\n" + note
 	}
+	set(monitor.Answered, nil)
 	reply(answer)
 }

@@ -91,10 +91,20 @@ type Decision struct {
 	Allowed bool
 	// Reply is sent instead of an answer when not allowed.
 	Reply string
+	// Reason says why not allowed: ReasonPaywall, ReasonLimit or
+	// ReasonNoLink (no payment link could be created).
+	Reason string
 	// Note is added after the answer when allowed (welcome, reminder or
 	// payment received); often empty.
 	Note string
 }
+
+// Reasons a parent is not allowed.
+const (
+	ReasonPaywall = "paywall"
+	ReasonLimit   = "limit"
+	ReasonNoLink  = "no_link"
+)
 
 // Charged reports whether u pays for the service: school parents only.
 func Charged(u *users.User) bool {
@@ -129,7 +139,12 @@ func (s *Service) Gate(ctx context.Context, number string, u *users.User) (Decis
 		// A payment may have succeeded without its webhook reaching us.
 		paidUntil, ok := s.reconcile(ctx, number)
 		if !ok {
-			return Decision{Reply: s.paywall(ctx, number, subjects, acc, now)}, nil
+			reply, ok := s.paywall(ctx, number, subjects, acc, now)
+			reason := ReasonPaywall
+			if !ok {
+				reason = ReasonNoLink
+			}
+			return Decision{Reply: reply, Reason: reason}, nil
 		}
 		acc.PaidUntil = paidUntil
 		note = s.paidNote(paidUntil)
@@ -141,7 +156,7 @@ func (s *Service) Gate(ctx context.Context, number string, u *users.User) (Decis
 			return Decision{}, fmt.Errorf("read usage: %w", err)
 		}
 		if used >= s.cfg.MonthlyLimit {
-			return Decision{Reply: s.limitReply(now)}, nil
+			return Decision{Reply: s.limitReply(now), Reason: ReasonLimit}, nil
 		}
 	}
 
@@ -241,8 +256,8 @@ func (s *Service) paidNote(until time.Time) string {
 }
 
 // paywall is the reply to a parent without access: payment links for
-// each plan.
-func (s *Service) paywall(ctx context.Context, number string, subjects []string, acc Access, now time.Time) string {
+// each plan. ok is false when no link could be created.
+func (s *Service) paywall(ctx context.Context, number string, subjects []string, acc Access, now time.Time) (string, bool) {
 	var b strings.Builder
 	if acc.PaidUntil.IsZero() {
 		fmt.Fprintf(&b, "Your free period with the %s assistant ended on %s.", s.cfg.OrgName, s.date(s.trialEnd(acc)))
@@ -262,10 +277,10 @@ func (s *Service) paywall(ctx context.Context, number string, subjects []string,
 		links++
 	}
 	if links == 0 {
-		return fmt.Sprintf("Your access to the %s assistant has ended, and I couldn't create a payment link right now. Please try again in a little while.", s.cfg.OrgName)
+		return fmt.Sprintf("Your access to the %s assistant has ended, and I couldn't create a payment link right now. Please try again in a little while.", s.cfg.OrgName), false
 	}
 	b.WriteString("\nPay with Mobile Money or card. One payment covers your whole family. Once you've paid, send any message to continue.")
-	return b.String()
+	return b.String(), true
 }
 
 // link returns a payment page for the plan, reusing a recent unpaid one.

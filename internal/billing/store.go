@@ -309,3 +309,63 @@ func (s *Store) Complete(ctx context.Context, reference string, now time.Time, f
 	}
 	return until, true, tx.Commit()
 }
+
+// OrgStats summarizes one organization's subscriptions for the dashboard.
+type OrgStats struct {
+	Org string `json:"org"`
+	// Payments and Revenue (smallest unit, per currency) since the given
+	// time.
+	Payments int              `json:"payments"`
+	Revenue  map[string]int64 `json:"revenue"`
+	// Students covered now by a paid period, and by the free trial only.
+	PaidStudents  int `json:"paid_students"`
+	TrialStudents int `json:"trial_students"`
+	// PendingLinks are payment links created since and not paid.
+	PendingLinks int `json:"pending_links"`
+}
+
+// Stats summarizes every organization's subscriptions. freeDays gives each
+// organization's free trial length.
+func (s *Store) Stats(ctx context.Context, since, now time.Time, freeDays map[string]int) ([]OrgStats, error) {
+	out := []OrgStats{}
+	for org, days := range freeDays {
+		st := OrgStats{Org: org, Revenue: map[string]int64{}}
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT status, currency, COUNT(*), COALESCE(SUM(amount), 0) FROM payments
+			WHERE org = ? AND ((status = ? AND paid_at >= ?) OR (status = ? AND created >= ?))
+			GROUP BY status, currency`,
+			org, statusPaid, since.Unix(), statusPending, since.Unix())
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var status, currency string
+			var n int
+			var sum int64
+			if err := rows.Scan(&status, &currency, &n, &sum); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if status == statusPaid {
+				st.Payments += n
+				st.Revenue[currency] += sum
+			} else {
+				st.PendingLinks += n
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		trialCutoff := now.AddDate(0, 0, -days).Unix()
+		err = s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(SUM(paid_until > ?), 0), COALESCE(SUM(paid_until <= ? AND trial_start > ?), 0)
+			FROM subjects WHERE org = ?`,
+			now.Unix(), now.Unix(), trialCutoff, org).Scan(&st.PaidStudents, &st.TrialStudents)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}

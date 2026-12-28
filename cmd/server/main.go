@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"opk-whatsapp-ai/internal/dedupe"
 	"opk-whatsapp-ai/internal/handlers"
 	"opk-whatsapp-ai/internal/llm"
+	"opk-whatsapp-ai/internal/monitor"
 	"opk-whatsapp-ai/internal/paystack"
 	"opk-whatsapp-ai/internal/queue"
 	"opk-whatsapp-ai/internal/users"
@@ -44,11 +46,20 @@ const (
 	firstAttemptWait = 20 * time.Second
 )
 
+// version is set at build time: -ldflags "-X main.version=<git commit>".
+var version = "dev"
+
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		log.Fatalf("Load configuration: %v", err)
 	}
+	log.Printf("Version %s", version)
+
+	// Message outcomes for the dashboard. If the file can't be opened they
+	// are kept in memory instead.
+	mon := monitor.Open(cfg.MonitorDB)
+	defer mon.Close()
 
 	stop, cancelSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancelSignals()
@@ -64,11 +75,13 @@ func main() {
 		if err != nil {
 			log.Fatalf("Set up organization: %v", err)
 		}
+		org.OnStatusChange(func(up bool, cause error) { mon.OrgChanged(org.ID, up, cause) })
 		orgs = append(orgs, org)
 	}
 
 	monitorCtx, stopMonitors := context.WithCancel(context.Background())
 	defer stopMonitors()
+	go mon.Run(monitorCtx)
 	for _, o := range orgs {
 		go o.Monitor(monitorCtx)
 	}
@@ -91,15 +104,18 @@ func main() {
 	}
 	handlers.NewHealthHandler(health).RegisterRoutes(router)
 
-	handlers.NewChatHandler(func(key string) (handlers.ChatOrg, bool) {
+	chat := handlers.NewChatHandler(func(key string) (handlers.ChatOrg, bool) {
 		o := registry.ByChatKey(key)
 		if o == nil {
 			return handlers.ChatOrg{}, false
 		}
 		return handlers.ChatOrg{ID: o.ID, Agent: o}, true
-	}, conversations).RegisterRoutes(router)
+	}, conversations)
+	chat.SetMonitor(mon)
+	chat.RegisterRoutes(router)
 
 	var (
+		billingStore *billing.Store
 		consumerDone = make(chan struct{})
 		stopConsumer = func() {}
 		memQueue     *queue.Memory
@@ -117,7 +133,7 @@ func main() {
 			log.Printf("Warning: DEDUPE=memory is only safe with a single server; use DEDUPE=dynamodb when running several")
 		}
 
-		billingStore, err := openBilling(cfg)
+		billingStore, err = openBilling(cfg)
 		if err != nil {
 			log.Fatalf("Open billing database: %v", err)
 		}
@@ -155,10 +171,13 @@ func main() {
 			log.Printf("Organization %q: WhatsApp number %s", o.ID, o.PhoneNumberID)
 		}
 		if len(payOrgs) > 0 {
-			handlers.NewPaystackHandler(payOrgs).RegisterRoutes(router)
+			ph := handlers.NewPaystackHandler(payOrgs)
+			ph.SetMonitor(mon)
+			ph.RegisterRoutes(router)
 			log.Println("Paystack webhook enabled at /webhook/paystack")
 		}
 		wa := handlers.NewWhatsAppHandler(waOrgs, q, cfg.WhatsAppVerifyToken, cfg.WhatsAppAppSecret, conversations)
+		wa.SetMonitor(mon)
 		wa.RegisterRoutes(router)
 		log.Println("WhatsApp webhook enabled at /webhook/whatsapp")
 
@@ -182,6 +201,8 @@ func main() {
 		log.Println("WhatsApp not configured; webhook disabled")
 		go waitForFirstAttempts(monitorCtx, orgs, firstAttemptWait)
 	}
+
+	registerAdmin(router, cfg, mon, registry, billingStore, conversations, memQueue)
 
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(cfg.ListenHost, cfg.Port),
@@ -242,6 +263,75 @@ wait:
 			log.Printf("Organization %q: running without its data source; its users are told to try later until it connects", o.ID)
 		}
 	}
+}
+
+// registerAdmin serves the monitoring dashboard at /admin when ADMIN_TOKEN
+// is set.
+func registerAdmin(router *gin.Engine, cfg *config.Config, mon *monitor.Monitor, registry *app.Registry,
+	billingStore *billing.Store, conversations *conversation.Store, memQueue *queue.Memory) {
+	if len(cfg.AdminToken) < 16 {
+		if cfg.AdminToken != "" {
+			log.Printf("Dashboard disabled: ADMIN_TOKEN must be at least 16 characters")
+		} else {
+			log.Printf("Dashboard disabled: set ADMIN_TOKEN to enable /admin")
+		}
+		return
+	}
+
+	src := handlers.AdminSources{
+		Orgs: func() []handlers.AdminOrg {
+			var out []handlers.AdminOrg
+			for _, o := range registry.All() {
+				oc, st := o.Config(), o.Status()
+				out = append(out, handlers.AdminOrg{
+					ID: o.ID, Name: o.Name, Profile: oc.Profile, Source: oc.DataSource,
+					Up: o.Available(), Since: unixMilli(st.Since),
+					LastError: st.LastError, LastErrorAt: unixMilli(st.LastErrorAt), LastCheck: unixMilli(st.LastCheck),
+					WhatsApp: oc.HasWhatsApp(), PhoneNumberID: oc.WhatsAppPhoneNumberID,
+					ChatAPI: oc.ChatAPIKey != "", Billing: oc.Billing != nil, StaffRoles: oc.StaffRoles,
+				})
+			}
+			return out
+		},
+		System: func() map[string]any {
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			sys := map[string]any{
+				"version":               version,
+				"started":               mon.Started().UnixMilli(),
+				"model":                 cfg.OpenRouterModel,
+				"workers":               cfg.Workers,
+				"workers_per_org":       cfg.WorkersPerOrg,
+				"conversations":         conversations.Len(),
+				"memory_mb":             ms.Alloc / (1 << 20),
+				"monitoring_persistent": mon.Persistent,
+			}
+			if memQueue != nil {
+				sys["queue_waiting"] = memQueue.Len()
+			}
+			return sys
+		},
+	}
+	if billingStore != nil {
+		freeDays := map[string]int{}
+		for _, oc := range cfg.Orgs {
+			if oc.Billing != nil {
+				freeDays[oc.ID] = oc.Billing.FreeDays
+			}
+		}
+		src.Billing = func(ctx context.Context, since time.Time) ([]billing.OrgStats, error) {
+			return billingStore.Stats(ctx, since, time.Now(), freeDays)
+		}
+	}
+	handlers.NewAdminHandler(cfg.AdminToken, mon, src).RegisterRoutes(router)
+	log.Println("Dashboard enabled at /admin")
+}
+
+func unixMilli(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixMilli()
 }
 
 // openBilling opens the subscription database when any organization

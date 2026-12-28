@@ -180,6 +180,44 @@ Setup:
 
 To test without waiting a month, set `"free_days": 0` while using the test key. Your next message as a parent then gets the payment links, and Paystack's test Mobile Money number completes the payment. Remember that a test number must be on a student's record to be treated as a parent.
 
+## Monitoring dashboard
+
+The service has a dashboard at `https://whatsapp-opk-ai.firstlovegallery.com/admin`. It shows:
+- **Organizations:** each one's channels, and whether its data source is connected. When a source is down, it shows the last error.
+- **Problems first:** a banner lists any data source that is down and any messages that failed in the last hour.
+- **Activity:** answered, refused and failed messages over 1 hour, 24 hours, 7 days or 30 days. It also shows reply times, the number of people, and AI model calls, tokens and cost.
+- **Most common errors:** errors grouped together, each with a hint on how to fix it. Below that, the latest failures: who it was (masked number and role), and the error.
+- **Data source history:** when each source went down and came back.
+- **Subscriptions,** when parents pay: payments, revenue, students covered.
+- **Service details:** version, uptime, model, queue and memory.
+
+No message text is stored, and phone numbers are masked.
+
+To turn it on:
+
+1. **Password.** Pick a long random password, at least 16 characters:
+   ```sh
+   openssl rand -hex 24
+   ```
+   Add it to `.env`:
+   ```
+   ADMIN_TOKEN=<the password>
+   ```
+   The browser asks for a user name and password. Any user name works.
+2. **Storage.** The history is kept for 90 days in `deploy/linode/data/monitor.db`. It uses the same folder as subscriptions, so create that folder once if you haven't:
+   ```sh
+   mkdir -p data && sudo chown 65532:65532 data
+   ```
+   Without it the dashboard still works, but its history is lost on every restart, and it says so.
+3. Restart. The log shows `Dashboard enabled at /admin`.
+
+Build the image with its version so the dashboard shows which commit is running:
+```sh
+docker buildx build --platform linux/amd64 --build-arg VERSION=$(git rev-parse --short HEAD) -t opk-whatsapp-ai:local --load .
+```
+
+The dashboard can't tell you when the whole server is down. For that, use a free uptime monitor, such as UptimeRobot or Better Stack. Point it at `/health` (the server is answering) and `/health/datasource` (every data source is connected; answers 503 if not), and it will email you when either fails.
+
 ## Checking on it
 
 - Logs: `docker compose logs -f --since 1h`

@@ -63,6 +63,12 @@ type Config struct {
 	// an organization has billing.
 	BillingDB string
 
+	// MonitorDB is the SQLite file holding message outcomes for the
+	// dashboard. AdminToken is the dashboard's password; empty disables
+	// the dashboard.
+	MonitorDB  string
+	AdminToken string
+
 	// Orgs are the organizations this service answers for.
 	Orgs []OrgConfig
 }
@@ -174,6 +180,8 @@ func Load() (*Config, error) {
 		Dedupe:              strings.ToLower(getEnv("DEDUPE", "memory")),
 		DedupeTable:         getEnv("DEDUPE_TABLE", ""),
 		BillingDB:           getEnv("BILLING_DB", "/data/billing.db"),
+		MonitorDB:           getEnv("MONITOR_DB", "/data/monitor.db"),
+		AdminToken:          getEnv("ADMIN_TOKEN", ""),
 	}
 
 	workers, err := strconv.Atoi(getEnv("WORKERS", "4"))

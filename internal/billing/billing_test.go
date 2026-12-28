@@ -362,3 +362,25 @@ func TestMoney(t *testing.T) {
 		t.Error("ToMinor rounding")
 	}
 }
+
+func TestStats(t *testing.T) {
+	s, pay, c := newTestService(t, 0)
+	gate(t, s, "233200000001", parent("233200000001", 1, 2))
+	gate(t, s, "233200000003", parent("233200000003", 3))
+	c.days(31)
+	gate(t, s, "233200000001", parent("233200000001", 1, 2))
+	ref := pay.pay(t, "month")
+	if _, _, err := s.Confirm(context.Background(), ref); err != nil {
+		t.Fatal(err)
+	}
+	gate(t, s, "233200000004", parent("233200000004", 4)) // new family, in trial
+
+	stats, err := s.store.Stats(context.Background(), c.t.Add(-time.Hour), c.t, map[string]int{"school": 30})
+	if err != nil || len(stats) != 1 {
+		t.Fatalf("%v %+v", err, stats)
+	}
+	st := stats[0]
+	if st.Payments != 1 || st.Revenue["GHS"] != 1000 || st.PaidStudents != 2 || st.TrialStudents != 1 || st.PendingLinks != 1 {
+		t.Fatalf("stats = %+v", st)
+	}
+}

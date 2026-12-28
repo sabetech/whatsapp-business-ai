@@ -157,6 +157,59 @@ type Org struct {
 	available atomic.Bool
 	firstTry  chan struct{} // closed after the first connection attempt
 	firstOnce sync.Once
+
+	statusMu sync.Mutex
+	status   Status
+	// onChange, if set, is told when the data source goes down or comes
+	// back (for monitoring).
+	onChange func(up bool, cause error)
+}
+
+// Status is an organization's data source state, for the dashboard.
+type Status struct {
+	// Up is true while the data source is connected and answering.
+	Up bool
+	// Since is when Up last changed (zero before the first attempt).
+	Since time.Time
+	// LastError is the latest connection or health check error, and
+	// LastErrorAt when it happened.
+	LastError   string
+	LastErrorAt time.Time
+	// LastCheck is when the data source was last tried.
+	LastCheck time.Time
+}
+
+// OnStatusChange sets a function told whenever the data source goes down
+// or comes back. Call it before Monitor.
+func (o *Org) OnStatusChange(f func(up bool, cause error)) { o.onChange = f }
+
+// Status returns the data source state.
+func (o *Org) Status() Status {
+	o.statusMu.Lock()
+	defer o.statusMu.Unlock()
+	return o.status
+}
+
+// Config returns the organization's settings.
+func (o *Org) Config() config.OrgConfig { return o.cfg }
+
+// noteCheck records a connection attempt or health check; changed says
+// whether availability changed (or this is the first attempt).
+func (o *Org) noteCheck(up bool, err error) {
+	now := time.Now()
+	o.statusMu.Lock()
+	changed := o.status.Since.IsZero() || o.status.Up != up
+	o.status.LastCheck = now
+	if err != nil {
+		o.status.LastError, o.status.LastErrorAt = err.Error(), now
+	}
+	if changed {
+		o.status.Up, o.status.Since = up, now
+	}
+	o.statusMu.Unlock()
+	if changed && o.onChange != nil {
+		o.onChange(up, err)
+	}
 }
 
 // runtime is the part of an organization built from its data source.
@@ -252,8 +305,10 @@ func (o *Org) Monitor(ctx context.Context) {
 		cancel()
 		if err == nil {
 			log.Printf("Organization %q: connected to %s data source", o.ID, o.SourceKind())
+			o.noteCheck(true, nil)
 			break
 		}
+		o.noteCheck(false, err)
 		log.Printf("Organization %q: cannot connect to %s data source (retrying in %s): %v", o.ID, o.SourceKind(), wait, err)
 		o.markTried()
 		select {
@@ -282,6 +337,7 @@ func (o *Org) Monitor(ctx context.Context) {
 			if !o.available.Swap(true) {
 				log.Printf("Organization %q: %s data source is back", o.ID, o.SourceKind())
 			}
+			o.noteCheck(true, nil)
 		case ctx.Err() != nil:
 			return
 		default:
@@ -289,6 +345,7 @@ func (o *Org) Monitor(ctx context.Context) {
 			if failures >= failuresToMarkDown && o.available.Swap(false) {
 				log.Printf("Organization %q: %s data source unavailable; answering its users with a notice until it is back: %v", o.ID, o.SourceKind(), err)
 			}
+			o.noteCheck(o.available.Load(), err)
 		}
 	}
 }

@@ -68,6 +68,12 @@ type chatRequest struct {
 	Messages   []Message        `json:"messages"`
 	Tools      []ToolDefinition `json:"tools,omitempty"`
 	ToolChoice string           `json:"tool_choice,omitempty"`
+	// Usage asks OpenRouter to report each call's cost.
+	Usage *usageRequest `json:"usage,omitempty"`
+}
+
+type usageRequest struct {
+	Include bool `json:"include"`
 }
 
 type chatResponse struct {
@@ -75,6 +81,12 @@ type chatResponse struct {
 		Message      AssistantMessage `json:"message"`
 		FinishReason string           `json:"finish_reason"`
 	} `json:"choices"`
+
+	Usage *struct {
+		PromptTokens     int     `json:"prompt_tokens"`
+		CompletionTokens int     `json:"completion_tokens"`
+		Cost             float64 `json:"cost"`
+	} `json:"usage,omitempty"`
 
 	Error *struct {
 		Message string `json:"message"`
@@ -111,6 +123,9 @@ func (c *Client) ChatWithTools(
 		Tools:      tools,
 		ToolChoice: "auto",
 	}
+	if strings.Contains(c.baseURL, "openrouter.ai") {
+		payload.Usage = &usageRequest{Include: true}
+	}
 
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -130,8 +145,12 @@ func (c *Client) ChatWithTools(
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
+	usage := usageFrom(ctx)
+	usage.call()
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		usage.fail()
 		return AssistantMessage{}, fmt.Errorf("send OpenRouter request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -142,6 +161,7 @@ func (c *Client) ChatWithTools(
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		usage.fail()
 		return AssistantMessage{}, fmt.Errorf(
 			"OpenRouter returned HTTP %d: %s",
 			resp.StatusCode,
@@ -152,6 +172,10 @@ func (c *Client) ChatWithTools(
 	var result chatResponse
 	if err := json.Unmarshal(responseBody, &result); err != nil {
 		return AssistantMessage{}, fmt.Errorf("decode OpenRouter response: %w", err)
+	}
+
+	if result.Usage != nil {
+		usage.add(result.Usage.PromptTokens, result.Usage.CompletionTokens, result.Usage.Cost)
 	}
 
 	if result.Error != nil {

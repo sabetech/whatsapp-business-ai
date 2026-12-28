@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assistant monitoring</title>
+<style>
+:root {
+  color-scheme: light;
+  --surface-0: #f5f5f4;
+  --surface-1: #ffffff;
+  --border: #e3e3e1;
+  --grid: #ececea;
+  --text-primary: #191919;
+  --text-secondary: #666666;
+  --series-answered: #257de0;
+  --series-denied: #a3a3a3;
+  --good: #0aac23;
+  --good-text: #006c10;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+  --critical-bg: #fdecec;
+  --warning-bg: #fff6e0;
+  --good-bg: #e9f8ec;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface-0: #111111;
+    --surface-1: #191919;
+    --border: #2e2e2e;
+    --grid: #262626;
+    --text-primary: #efefef;
+    --text-secondary: #9c9c9c;
+    --series-answered: #338ced;
+    --series-denied: #6b6b6b;
+    --good-text: #4cd463;
+    --critical-bg: #3a1d1d;
+    --warning-bg: #3a3017;
+    --good-bg: #17331c;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--surface-0); color: var(--text-primary); }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 16px 24px; background: var(--surface-1); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 2; }
+h1 { font-size: 18px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 12px; }
+main { padding: 20px 24px 48px; max-width: 1400px; margin: 0 auto; display: grid; gap: 20px; }
+.muted { color: var(--text-secondary); }
+.small { font-size: 12px; }
+.controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; background: transparent; color: var(--text-primary); padding: 6px 12px; cursor: pointer; font: inherit; }
+.seg button[aria-pressed="true"] { background: var(--text-primary); color: var(--surface-1); }
+.btn { border: 1px solid var(--border); background: var(--surface-1); color: var(--text-primary); border-radius: 8px; padding: 6px 12px; cursor: pointer; font: inherit; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 16px; min-width: 0; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tile .label { color: var(--text-secondary); font-size: 12px; }
+.tile .value { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .sub { color: var(--text-secondary); font-size: 12px; }
+.alerts { display: grid; gap: 8px; }
+.alert { display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; border-radius: 10px; }
+.alert.critical { background: var(--critical-bg); }
+.alert.warning { background: var(--warning-bg); }
+.alert.good { background: var(--good-bg); }
+.alert .icon { font-weight: 700; width: 18px; text-align: center; flex: none; }
+.alert.critical .icon { color: var(--critical); }
+.alert.warning .icon { color: #b07a00; }
+.alert.good .icon { color: var(--good-text); }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 20px; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+th { color: var(--text-secondary); font-weight: 500; font-size: 12px; white-space: nowrap; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+td.when { white-space: nowrap; }
+.scroll { overflow-x: auto; }
+.status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-weight: 500; }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.dot.good { background: var(--good); }
+.dot.critical { background: var(--critical); }
+.dot.denied { background: var(--series-denied); }
+.dot.answered { background: var(--series-answered); }
+.pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); white-space: nowrap; }
+.pill.failed { border-color: var(--critical); color: var(--critical); }
+.err { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-word; }
+.hint { color: var(--text-secondary); font-size: 12px; margin-top: 3px; }
+.legend { display: flex; gap: 16px; font-size: 12px; color: var(--text-secondary); margin-bottom: 6px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.chart-wrap { position: relative; }
+svg { display: block; width: 100%; }
+.tooltip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.12); display: none; white-space: nowrap; z-index: 3; }
+.tooltip b { font-variant-numeric: tabular-nums; }
+.empty { color: var(--text-secondary); padding: 12px 0; }
+details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; margin-top: 8px; }
+#error { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Assistant monitoring</h1>
+    <div class="muted small" id="updated">Loading…</div>
+  </div>
+  <div class="controls">
+    <div class="seg" role="group" aria-label="Time range" id="ranges">
+      <button data-range="1h">1 hour</button>
+      <button data-range="24h">24 hours</button>
+      <button data-range="7d">7 days</button>
+      <button data-range="30d">30 days</button>
+    </div>
+    <button class="btn" id="refresh">Refresh</button>
+  </div>
+</header>
+<main>
+  <div class="alert critical" id="error"><span class="icon">✕</span><span id="error-text"></span></div>
+  <section class="alerts" id="alerts" aria-label="Problems"></section>
+  <section class="tiles" id="tiles"></section>
+
+  <section class="card">
+    <h2>Activity</h2>
+    <div class="legend">
+      <span><i class="dot answered"></i>Answered</span>
+      <span><i class="dot denied"></i>Refused (not registered, unpaid, …)</span>
+      <span><i class="dot critical"></i>Failed</span>
+    </div>
+    <div class="chart-wrap" id="chart"><div class="tooltip" id="tip"></div></div>
+    <details><summary>Show as table</summary><div class="scroll" id="chart-table"></div></details>
+  </section>
+
+  <section class="card">
+    <h2>Organizations</h2>
+    <div class="scroll" id="orgs"></div>
+  </section>
+
+  <div class="grid2">
+    <section class="card">
+      <h2>Most common errors</h2>
+      <div id="errors"></div>
+    </section>
+    <section class="card">
+      <h2>What happened to messages</h2>
+      <div class="scroll" id="outcomes"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Recent failures <span class="muted small">(latest 20)</span></h2>
+    <div class="scroll" id="failures"></div>
+  </section>
+
+  <section class="card" id="billing-card" hidden>
+    <h2>Subscriptions</h2>
+    <div class="scroll" id="billing"></div>
+  </section>
+
+  <div class="grid2">
+    <section class="card">
+      <h2>Data source history <span class="muted small">(last 30 days)</span></h2>
+      <div class="scroll" id="orgevents"></div>
+    </section>
+    <section class="card">
+      <h2>Service</h2>
+      <div id="system"></div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Latest activity <span class="muted small">(latest 25)</span></h2>
+    <div class="scroll" id="recent"></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let range = localStorage.getItem("range") || "24h";
+let data = null;
+
+const HINTS = {
+  agent_failed: "The AI model call failed. HTTP 429: rate limit or out of credit (check OpenRouter credits). HTTP 404: the model or its provider is gone (change OPENROUTER_MODEL). HTTP 401: wrong OPENROUTER_API_KEY.",
+  source_unavailable: "The organization's database is down or unreachable. See the data source history and the organization's last error.",
+  lookup_failed: "Looking up the sender in the database failed. Check the database user's permissions and the tables.",
+  send_failed: "WhatsApp refused the reply. Code 190: the access token expired (use a System User token). Code 131047: more than 24 hours since the person last wrote.",
+  webhook_rejected: "A webhook's signature did not match. Check WHATSAPP_APP_SECRET (or the Paystack secret key) in .env. A few of these can also be strangers probing the URL.",
+  unknown_number: "A message arrived for a business number that is not in orgs.json. Add its phone_number_id to the right organization.",
+  busy: "The person's earlier message took the whole reply time, usually because the model was very slow.",
+  enqueue_failed: "The message queue was full: the server is overloaded or the workers are stuck.",
+  billing_failed: "The subscription database failed. Check that deploy/linode/data is writable (owned by 65532).",
+  link_failed: "Paystack could not create payment links. Check the Paystack secret key and the account's status.",
+  payment_failed: "A payment could not be confirmed. Paystack retries automatically; check the log if it repeats.",
+};
+const LABELS = {
+  answered: "Answered", reset: "Conversation reset", payment_received: "Payment received",
+  not_registered: "Not registered", not_permitted: "Role not allowed", text_only: "Not a text message",
+  too_long: "Message too long", paywall: "Asked to pay", limit: "Monthly limit reached", bad_request: "Bad API request",
+  agent_failed: "AI model failed", source_unavailable: "Database unavailable", lookup_failed: "User lookup failed",
+  send_failed: "Reply not delivered", billing_failed: "Subscription check failed", busy: "Timed out waiting",
+  enqueue_failed: "Queue full", payment_failed: "Payment not confirmed", link_failed: "No payment link",
+  webhook_rejected: "Webhook rejected", unknown_number: "Unknown business number",
+};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+const nf = new Intl.NumberFormat();
+function num(n) { return nf.format(n || 0); }
+function pct(x) { return (x * 100).toFixed(x > 0 && x < 0.01 ? 2 : 1) + "%"; }
+function secs(ms) { return ms ? (ms < 10000 ? (ms / 1000).toFixed(1) : Math.round(ms / 1000)) + " s" : "–"; }
+function usd(x) { return "$" + (x || 0).toFixed(x && x < 1 ? 4 : 2); }
+function when(ms) {
+  if (!ms) return "–";
+  const d = new Date(ms);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+function ago(ms) {
+  if (!ms) return "never";
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return Math.round(s) + " s ago";
+  if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 86400) return Math.round(s / 3600) + " h ago";
+  return Math.round(s / 86400) + " days ago";
+}
+function label(o) { return LABELS[o] || o; }
+function outcomePill(o, level) {
+  return `<span class="pill ${level === "failed" ? "failed" : ""}">${esc(label(o))}</span>`;
+}
+function table(head, rows, empty) {
+  if (!rows.length) return `<div class="empty">${esc(empty)}</div>`;
+  return `<table><thead><tr>${head.map((h) => `<th class="${h.num ? "num" : ""}">${esc(h.t ?? h)}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>`;
+}
+
+async function load() {
+  try {
+    const res = await fetch(`api/overview?range=${encodeURIComponent(range)}`, { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    data = await res.json();
+    $("error").style.display = "none";
+    render();
+  } catch (e) {
+    $("error").style.display = "flex";
+    $("error-text").textContent = `Could not load the dashboard data (${e.message}). The service may be down or restarting.`;
+  }
+}
+
+function render() {
+  const s = data.summary, t = s.totals;
+  document.querySelectorAll("#ranges button").forEach((b) => b.setAttribute("aria-pressed", b.dataset.range === range));
+  $("updated").textContent = `Updated ${new Date(data.generated).toLocaleTimeString()} · refreshes every 30 s`;
+
+  renderAlerts();
+
+  const tiles = [
+    { label: "Messages", value: num(t.messages), sub: `${num(t.users)} people` },
+    { label: "Answered", value: num(t.answered), sub: t.messages ? pct(t.answered / t.messages) + " of messages" : "" },
+    { label: "Failed", value: num(t.failed), sub: t.messages ? pct(t.failure_rate) + " failure rate" : "", bad: t.failed > 0 },
+    { label: "Refused", value: num(t.denied), sub: "not registered, unpaid, …" },
+    { label: "Reply time", value: secs(t.p50_ms), sub: `median · 95% within ${secs(t.p95_ms)}` },
+    { label: "AI model cost", value: usd(t.cost), sub: `${num(t.llm_calls)} calls · ${num(t.prompt_tokens + t.completion_tokens)} tokens` },
+  ];
+  $("tiles").innerHTML = tiles.map((x) => `<div class="card tile"><div class="label">${esc(x.label)}</div>
+    <div class="value" style="${x.bad ? "color:var(--critical)" : ""}">${esc(x.value)}</div><div class="sub">${esc(x.sub)}</div></div>`).join("");
+
+  renderChart(s);
+  renderOrgs();
+
+  $("errors").innerHTML = s.top_errors.length ? s.top_errors.map((g) => `
+    <div style="padding:8px 0;border-bottom:1px solid var(--grid)">
+      <div>${outcomePill(g.outcome, "failed")} <b>${num(g.count)}×</b> <span class="muted small">${esc(g.org)} · last ${esc(ago(g.last))}</span></div>
+      ${g.error ? `<div class="err" style="margin-top:4px">${esc(g.error)}</div>` : ""}
+      ${HINTS[g.outcome] ? `<div class="hint">How to fix: ${esc(HINTS[g.outcome])}</div>` : ""}
+    </div>`).join("") : `<div class="empty">No failures in this period.</div>`;
+
+  $("outcomes").innerHTML = table(["Organization", "Outcome", { t: "Count", num: true }],
+    s.outcomes.map((o) => `<tr><td>${esc(o.org)}</td><td><span class="status"><i class="dot ${o.level === "ok" ? "answered" : o.level === "denied" ? "denied" : "critical"}"></i>${esc(label(o.outcome))}</span></td><td class="num">${num(o.count)}</td></tr>`),
+    "No messages in this period.");
+
+  $("failures").innerHTML = table(["Time", "Organization", "Channel", "What failed", "Who", { t: "Took", num: true }, "Error"],
+    s.recent_failures.slice(0, 20).map((e) => `<tr><td class="when">${esc(when(e.t))}</td><td>${esc(e.org || "–")}</td><td>${esc(e.channel)}</td><td>${outcomePill(e.outcome, "failed")}</td><td>${esc(e.user || "–")}<div class="muted small">${esc(e.role)}</div></td><td class="num">${esc(secs(e.duration_ms))}</td><td class="err">${esc(e.error)}</td></tr>`),
+    "No failures in this period.");
+
+  $("recent").innerHTML = table(["Time", "Organization", "Channel", "Outcome", "Who", { t: "Took", num: true }, { t: "AI calls", num: true }, { t: "Cost", num: true }],
+    s.recent.slice(0, 25).map((e) => `<tr><td class="when">${esc(when(e.t))}</td><td>${esc(e.org || "–")}</td><td>${esc(e.channel)}</td><td>${outcomePill(e.outcome, e.level)}</td><td>${esc(e.user || "–")}<div class="muted small">${esc(e.role)}</div></td><td class="num">${esc(secs(e.duration_ms))}</td><td class="num">${num(e.llm_calls)}</td><td class="num">${e.cost ? usd(e.cost) : "–"}</td></tr>`),
+    "Nothing yet.");
+
+  $("orgevents").innerHTML = table(["Time", "Organization", "Change", "Error"],
+    s.org_events.map((e) => `<tr><td>${esc(when(e.t))}</td><td>${esc(e.org)}</td><td><span class="status"><i class="dot ${e.up ? "good" : "critical"}"></i>${e.up ? "Connected" : "Went down"}</span></td><td class="err">${esc(e.error)}</td></tr>`),
+    "No changes recorded.");
+
+  renderBilling();
+  renderSystem();
+}
+
+function renderAlerts() {
+  const s = data.summary, out = [];
+  for (const o of data.orgs) {
+    if (!o.up) out.push(["critical", `<b>${esc(o.name)}</b>: data source (${esc(o.source)}) is down${o.since ? " since " + esc(when(o.since)) : ""}. ${o.last_error ? `<span class="err">${esc(o.last_error)}</span>` : ""}`]);
+  }
+  const hourAgo = Date.now() - 3600e3;
+  const recentFails = s.recent_failures.filter((e) => e.t >= hourAgo);
+  if (recentFails.length) {
+    const kinds = [...new Set(recentFails.map((e) => label(e.outcome)))].join(", ");
+    out.push(["critical", `<b>${recentFails.length} failed message${recentFails.length > 1 ? "s" : ""}</b> in the last hour (${esc(kinds)}). See "Most common errors" for how to fix.`]);
+  }
+  const t = s.totals;
+  if (t.llm_calls >= 5 && t.llm_failed / t.llm_calls > 0.2) {
+    out.push(["warning", `${pct(t.llm_failed / t.llm_calls)} of AI model calls failed in this period. Check OpenRouter credit and the model.`]);
+  }
+  if (t.p95_ms > 60000) out.push(["warning", `Replies are slow: 5% took over ${secs(t.p95_ms)}.`]);
+  if (data.system && data.system.monitoring_persistent === false) {
+    out.push(["warning", "Monitoring history is kept in memory only and is lost on restart. Make deploy/linode/data writable (sudo chown 65532:65532 data)."]);
+  }
+  if (!out.length) out.push(["good", "All clear: every data source is connected and nothing failed in the last hour."]);
+  const icons = { critical: "✕", warning: "!", good: "✓" };
+  $("alerts").innerHTML = out.map(([lvl, html]) => `<div class="alert ${lvl}"><span class="icon" aria-hidden="true">${icons[lvl]}</span><span><span class="sr-only" style="position:absolute;left:-9999px">${lvl}:</span>${html}</span></div>`).join("");
+}
+
+function renderOrgs() {
+  const by = data.summary.by_org;
+  const rows = data.orgs.map((o) => {
+    const t = by[o.id] || {};
+    const channels = [o.whatsapp ? "WhatsApp" : "", o.chat_api ? "API" : ""].filter(Boolean).join(" + ") || "none";
+    return `<tr>
+      <td><b>${esc(o.name)}</b><div class="muted small">${esc(o.id)}${o.profile ? " · " + esc(o.profile) : ""}</div></td>
+      <td><span class="status"><i class="dot ${o.up ? "good" : "critical"}"></i>${o.up ? "Connected" : "Down"}</span>
+        <div class="muted small">${esc(o.source)}${o.since ? " · since " + esc(when(o.since)) : ""}</div></td>
+      <td>${esc(channels)}${o.billing ? '<div class="muted small">parents subscribe</div>' : ""}</td>
+      <td class="num">${num(t.messages)}</td>
+      <td class="num" style="${t.failed ? "color:var(--critical);font-weight:600" : ""}">${num(t.failed)}${t.messages ? `<div class="muted small">${pct(t.failure_rate || 0)}</div>` : ""}</td>
+      <td class="num">${num(t.users)}</td>
+      <td class="num">${esc(secs(t.p95_ms))}</td>
+      <td class="num">${usd(t.cost)}</td>
+      <td>${esc(ago(t.last_message))}</td>
+      <td>${o.last_error ? `<div class="err">${esc(o.last_error)}</div><div class="muted small">${esc(ago(o.last_error_at))}</div>` : '<span class="muted">–</span>'}</td>
+    </tr>`;
+  });
+  $("orgs").innerHTML = table(["Organization", "Data source", "Channels", { t: "Messages", num: true }, { t: "Failed", num: true },
+    { t: "People", num: true }, { t: "Reply time (95%)", num: true }, { t: "AI cost", num: true }, "Last message", "Last data source error"], rows, "No organizations configured.");
+}
+
+function renderChart(s) {
+  const wrap = $("chart"), tip = $("tip");
+  wrap.querySelectorAll("svg").forEach((n) => n.remove());
+  const series = s.series, W = Math.max(wrap.clientWidth, 320), H = 220;
+  const m = { l: 40, r: 8, t: 8, b: 26 };
+  const max = Math.max(1, ...series.map((b) => b.answered + b.denied + b.failed));
+  const step = niceStep(max), top = Math.ceil(max / step) * step;
+  const iw = W - m.l - m.r, ih = H - m.t - m.b, bw = iw / series.length;
+  const barW = Math.max(2, Math.min(28, bw - 2));
+  const y = (v) => m.t + ih - (v / top) * ih;
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Messages over time: answered, refused and failed");
+  let html = "";
+  for (let v = 0; v <= top; v += step) {
+    html += `<line x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)" stroke-width="1"/>
+      <text x="${m.l - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--text-secondary)">${v}</text>`;
+  }
+  const labelEvery = Math.ceil(series.length / Math.max(1, Math.floor(iw / 70)));
+  series.forEach((b, i) => {
+    const x = m.l + i * bw + (bw - barW) / 2;
+    let base = 0;
+    const parts = [["answered", "var(--series-answered)"], ["denied", "var(--series-denied)"], ["failed", "var(--critical)"]];
+    const segs = parts.filter(([k]) => b[k] > 0);
+    segs.forEach(([k, color], j) => {
+      const y0 = y(base), y1 = y(base + b[k]);
+      const h = Math.max(1, y0 - y1 - (j > 0 ? 2 : 0));
+      const isTop = j === segs.length - 1, r = isTop ? Math.min(4, barW / 2, h) : 0;
+      html += r ? `<path d="${roundTop(x, y1, barW, h, r)}" fill="${color}"/>` : `<rect x="${x}" y="${y1}" width="${barW}" height="${h}" fill="${color}"/>`;
+      base += b[k];
+    });
+    if (i % labelEvery === 0) {
+      html += `<text x="${x + barW / 2}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--text-secondary)">${esc(tickLabel(b.t, s.bucket_ms))}</text>`;
+    }
+    html += `<rect class="hit" data-i="${i}" x="${m.l + i * bw}" y="${m.t}" width="${bw}" height="${ih}" fill="transparent"/>`;
+  });
+  html += `<line x1="${m.l}" x2="${W - m.r}" y1="${y(0)}" y2="${y(0)}" stroke="var(--text-secondary)" stroke-width="1"/>`;
+  svg.innerHTML = html;
+  wrap.appendChild(svg);
+
+  svg.addEventListener("mousemove", (ev) => {
+    const hit = ev.target.closest(".hit");
+    if (!hit) { tip.style.display = "none"; return; }
+    const b = series[+hit.dataset.i];
+    tip.innerHTML = `<div class="muted">${esc(rangeLabel(b.t, s.bucket_ms))}</div>
+      <div><i class="dot answered"></i> Answered <b>${num(b.answered)}</b></div>
+      <div><i class="dot denied"></i> Refused <b>${num(b.denied)}</b></div>
+      <div><i class="dot critical"></i> Failed <b>${num(b.failed)}</b></div>`;
+    tip.style.display = "block";
+    const r = wrap.getBoundingClientRect();
+    let left = ev.clientX - r.left + 12;
+    if (left + tip.offsetWidth > r.width) left = ev.clientX - r.left - tip.offsetWidth - 12;
+    tip.style.left = left + "px";
+    tip.style.top = Math.max(0, ev.clientY - r.top - tip.offsetHeight - 8) + "px";
+  });
+  svg.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+
+  $("chart-table").innerHTML = table(["Period", { t: "Answered", num: true }, { t: "Refused", num: true }, { t: "Failed", num: true }],
+    series.filter((b) => b.answered + b.denied + b.failed > 0).map((b) => `<tr><td>${esc(rangeLabel(b.t, s.bucket_ms))}</td><td class="num">${num(b.answered)}</td><td class="num">${num(b.denied)}</td><td class="num">${num(b.failed)}</td></tr>`),
+    "No messages in this period.");
+}
+function roundTop(x, y, w, h, r) {
+  return `M${x},${y + h} V${y + r} Q${x},${y} ${x + r},${y} H${x + w - r} Q${x + w},${y} ${x + w},${y + r} V${y + h} Z`;
+}
+function niceStep(max) {
+  const raw = max / 4, p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / p;
+  return Math.max(1, (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p);
+}
+function tickLabel(t, bucket) {
+  const d = new Date(t);
+  if (bucket >= 86400e3) return d.toLocaleDateString([], { day: "numeric", month: "short" });
+  if (bucket >= 6 * 3600e3) return d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + d.getHours() + "h";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+function rangeLabel(t, bucket) {
+  const a = new Date(t), b = new Date(t + bucket);
+  const opts = bucket >= 86400e3 ? { day: "numeric", month: "short" } : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" };
+  return `${a.toLocaleString([], opts)} – ${b.toLocaleString([], bucket >= 86400e3 ? opts : { hour: "2-digit", minute: "2-digit" })}`;
+}
+
+function renderBilling() {
+  const b = data.billing;
+  $("billing-card").hidden = !b || !b.length;
+  if (!b || !b.length) return;
+  const money = (rev) => Object.entries(rev || {}).map(([c, v]) => `${c} ${(v / 100).toFixed(2)}`).join(", ") || "–";
+  $("billing").innerHTML = table(["Organization", { t: "Payments", num: true }, "Revenue", { t: "Students covered (paid)", num: true }, { t: "Students in free trial", num: true }, { t: "Unpaid links", num: true }],
+    b.map((x) => `<tr><td>${esc(x.org)}</td><td class="num">${num(x.payments)}</td><td>${esc(money(x.revenue))}</td><td class="num">${num(x.paid_students)}</td><td class="num">${num(x.trial_students)}</td><td class="num">${num(x.pending_links)}</td></tr>`), "");
+}
+
+function renderSystem() {
+  const y = data.system || {};
+  const rows = [
+    ["Version", y.version],
+    ["Running since", y.started ? `${when(y.started)} (${ago(y.started).replace(" ago", "")})` : "–"],
+    ["AI model", y.model],
+    ["Workers", y.workers != null ? `${y.workers} (at most ${y.workers_per_org} per organization)` : "–"],
+    ["Messages waiting in queue", y.queue_waiting != null ? num(y.queue_waiting) : "–"],
+    ["Conversations in memory", y.conversations != null ? num(y.conversations) : "–"],
+    ["Memory used", y.memory_mb != null ? `${y.memory_mb} MB` : "–"],
+    ["Monitoring history", y.monitoring_persistent ? "Saved to disk (kept 90 days)" : "In memory only (lost on restart)"],
+  ];
+  $("system").innerHTML = `<table><tbody>${rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v ?? "–")}</td></tr>`).join("")}</tbody></table>`;
+}
+
+document.querySelectorAll("#ranges button").forEach((b) => b.addEventListener("click", () => {
+  range = b.dataset.range;
+  localStorage.setItem("range", range);
+  load();
+}));
+$("refresh").addEventListener("click", load);
+window.addEventListener("resize", () => { if (data) renderChart(data.summary); });
+load();
+setInterval(() => { if (!document.hidden) load(); }, 30000);
+</script>
+</body>
+</html>
